@@ -124,7 +124,7 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
     def complete_sprint_review_step(program: str, expected_sprint_id: str, next_sprint_id: str) -> dict[str, Any]:
         be = _require_backend()
         st = be.control.get_program_state(program)
-        if str(st.get("phase") or "") == PHASE_REEVAL_DONE:
+        if str(st.get("phase") or "") == PHASE_REEVAL_DONE and str(st.get("current_sprint_id") or "") == expected_sprint_id:
             return st
         return be.control.complete_sprint_review(
             program=program, expected_sprint_id=expected_sprint_id, next_sprint_id=next_sprint_id,
@@ -141,26 +141,31 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
     @dbos_cls.workflow(name="sov_control_chungus_workflow")
     def chungus_workflow(program: str, repo_slug: str, stages: list[str]) -> dict[str, Any]:
         meta = {"stages": list(stages)}
-        if not check_phase_step(program, PHASE_CHUNGUS):
-            audit_job_finish_step(program, "chungus", "failed", "phase_changed_before_execution")
-            return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": [], "error": "phase_changed_before_execution"}
         results: list[dict[str, Any]] = []
-        for st in stages:
-            dbos_cls.set_event("progress", {"program": program, "kind": "chungus", "stage": st})
-            res = run_stage_step(st, {"program": program, "repo_slug": repo_slug})
-            results.append(res)
-            if not res.get("ok"):
-                err = f"stage_{st}_failed"
-                audit_job_finish_step(program, "chungus", "failed", err)
-                return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": results, "error": err}
-        planned_sid = find_planned_sprint_step(program, "")
-        if not planned_sid:
-            audit_job_finish_step(program, "chungus", "failed", "no_planned_sprint_after_audit")
-            return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": results, "error": "no_planned_sprint_after_audit"}
-        complete_chungus_step(program, planned_sid)
-        audit_job_finish_step(program, "chungus", "succeeded", "")
-        dbos_cls.set_event("progress", {"program": program, "kind": "chungus", "stage": "completed", "sprint_id": planned_sid})
-        return {"status": "succeeded", "program": program, "kind": "chungus", "meta": meta, "sprint_id": planned_sid, "results": results, "error": ""}
+        try:
+            if not check_phase_step(program, PHASE_CHUNGUS):
+                audit_job_finish_step(program, "chungus", "failed", "phase_changed_before_execution")
+                return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": [], "error": "phase_changed_before_execution"}
+            for st in stages:
+                dbos_cls.set_event("progress", {"program": program, "kind": "chungus", "stage": st})
+                res = run_stage_step(st, {"program": program, "repo_slug": repo_slug})
+                results.append(res)
+                if not res.get("ok"):
+                    err = f"stage_{st}_failed"
+                    audit_job_finish_step(program, "chungus", "failed", err)
+                    return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": results, "error": err}
+            planned_sid = find_planned_sprint_step(program, "")
+            if not planned_sid:
+                audit_job_finish_step(program, "chungus", "failed", "no_planned_sprint_after_audit")
+                return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": results, "error": "no_planned_sprint_after_audit"}
+            complete_chungus_step(program, planned_sid)
+            audit_job_finish_step(program, "chungus", "succeeded", "")
+            dbos_cls.set_event("progress", {"program": program, "kind": "chungus", "stage": "completed", "sprint_id": planned_sid})
+            return {"status": "succeeded", "program": program, "kind": "chungus", "meta": meta, "sprint_id": planned_sid, "results": results, "error": ""}
+        except Exception as exc:  # noqa: BLE001
+            err = str(_sanitize_value(f"{type(exc).__name__}: {exc}"))[:300]
+            audit_job_finish_step(program, "chungus", "failed", err)
+            return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": results, "error": err}
 
     @dbos_cls.workflow(name="sov_control_sprint_review_workflow")
     def sprint_review_workflow(
@@ -172,32 +177,38 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
         reeval_specs: bool,
     ) -> dict[str, Any]:
         meta = {"sprint_id": sprint_id, "reeval_specs": bool(reeval_specs)}
-        if not check_phase_step(program, PHASE_AFTER_ACTION):
-            audit_job_finish_step(program, "sprint_review", "failed", "phase_changed_before_execution")
-            return {"status": "failed", "program": program, "kind": "sprint_review", "meta": meta, "results": [], "error": "phase_changed_before_execution"}
-        dbos_cls.set_event("progress", {"program": program, "kind": "sprint_review", "sprint_id": sprint_id, "stage": "sprint-review"})
-        fb = human_feedback.strip()
-        if reeval_specs:
-            fb = "[Re-evaluate specs/architecture.md, specs/statechart.md, and backlog stories against live learnings]\n" + fb
-        res = run_stage_step(
-            "sprint-review",
-            {
-                "program": program,
-                "repo_slug": repo_slug,
-                "sprint_id": sprint_id,
-                "oracle_contract_path": oracle_contract_path,
-                "human_feedback": fb,
-            },
-        )
-        results = [res]
-        if not res.get("ok"):
-            audit_job_finish_step(program, "sprint_review", "failed", "sprint_review_failed")
-            return {"status": "failed", "program": program, "kind": "sprint_review", "meta": meta, "results": results, "error": "sprint_review_failed"}
-        next_sid = find_planned_sprint_step(program, sprint_id)
-        complete_sprint_review_step(program, sprint_id, next_sid)
-        audit_job_finish_step(program, "sprint_review", "succeeded", "")
-        dbos_cls.set_event("progress", {"program": program, "kind": "sprint_review", "stage": "completed", "next_sprint_id": next_sid})
-        return {"status": "succeeded", "program": program, "kind": "sprint_review", "meta": meta, "next_sprint_id": next_sid, "results": results, "error": ""}
+        results: list[dict[str, Any]] = []
+        try:
+            if not check_phase_step(program, PHASE_AFTER_ACTION):
+                audit_job_finish_step(program, "sprint_review", "failed", "phase_changed_before_execution")
+                return {"status": "failed", "program": program, "kind": "sprint_review", "meta": meta, "results": [], "error": "phase_changed_before_execution"}
+            dbos_cls.set_event("progress", {"program": program, "kind": "sprint_review", "sprint_id": sprint_id, "stage": "sprint-review"})
+            fb = human_feedback.strip()
+            if reeval_specs:
+                fb = "[Re-evaluate specs/architecture.md, specs/statechart.md, and backlog stories against live learnings]\n" + fb
+            res = run_stage_step(
+                "sprint-review",
+                {
+                    "program": program,
+                    "repo_slug": repo_slug,
+                    "sprint_id": sprint_id,
+                    "oracle_contract_path": oracle_contract_path,
+                    "human_feedback": fb,
+                },
+            )
+            results = [res]
+            if not res.get("ok"):
+                audit_job_finish_step(program, "sprint_review", "failed", "sprint_review_failed")
+                return {"status": "failed", "program": program, "kind": "sprint_review", "meta": meta, "results": results, "error": "sprint_review_failed"}
+            next_sid = find_planned_sprint_step(program, sprint_id)
+            complete_sprint_review_step(program, sprint_id, next_sid)
+            audit_job_finish_step(program, "sprint_review", "succeeded", "")
+            dbos_cls.set_event("progress", {"program": program, "kind": "sprint_review", "stage": "completed", "next_sprint_id": next_sid})
+            return {"status": "succeeded", "program": program, "kind": "sprint_review", "meta": meta, "next_sprint_id": next_sid, "results": results, "error": ""}
+        except Exception as exc:  # noqa: BLE001
+            err = str(_sanitize_value(f"{type(exc).__name__}: {exc}"))[:300]
+            audit_job_finish_step(program, "sprint_review", "failed", err)
+            return {"status": "failed", "program": program, "kind": "sprint_review", "meta": meta, "results": results, "error": err}
 
     _WORKFLOWS["chungus"] = chungus_workflow
     _WORKFLOWS["sprint_review"] = sprint_review_workflow
@@ -234,36 +245,68 @@ class DBOSControlBackend:
         self.agent_token_file = agent_token_file
         self.agile_token_file = agile_token_file
         self.schema = schema
+        self.app_version = app_version or f"sov-control-{__version__}"
 
         _ACTIVE_BACKEND = self
-        self._workflows = _ensure_workflows_registered(self._dbos)
-        self._runtime = wf_rt.launch_service_dbos(
-            "sov-control",
-            dsn=dsn,
-            dsn_file=dsn_file,
-            schema=schema,
-            app_version=app_version or f"sov-control-{__version__}",
-        )
-        wf_rt.make_queue(CONTROL_QUEUE_NAME, partition_concurrency=1)
+        try:
+            self._workflows = _ensure_workflows_registered(self._dbos)
+            self._runtime = wf_rt.launch_service_dbos(
+                "sov-control",
+                dsn=dsn,
+                dsn_file=dsn_file,
+                schema=schema,
+                app_version=self.app_version,
+            )
+            wf_rt.make_queue(CONTROL_QUEUE_NAME, partition_concurrency=1)
+            self._cancel_foreign_version_workflows()
+        except BaseException:
+            if _ACTIVE_BACKEND is self:
+                _ACTIVE_BACKEND = None
+            raise
+
+    def _cancel_foreign_version_workflows(self) -> None:
+        """Cancel orphaned PENDING/ENQUEUED/DELAYED workflows from older app versions so upgrades never wedge a program."""
+        active = self._dbos.list_workflows(status=_ACTIVE_STATUSES, queue_name=CONTROL_QUEUE_NAME, load_input=False, load_output=False)
+        for wf in active:
+            old_ver = str(getattr(wf, "app_version", "") or "")
+            if old_ver and old_ver != self.app_version:
+                self._dbos.cancel_workflow(wf.workflow_id)
+                append_audit_jsonl(
+                    self.control.audit_path,
+                    {
+                        "event": "cancel_foreign_version_workflow",
+                        "workflow_id": str(wf.workflow_id),
+                        "program": str(getattr(wf, "queue_partition_key", "") or ""),
+                        "old_version": old_ver,
+                        "new_version": self.app_version,
+                    },
+                )
 
     def _assert_no_active_job(self, program: str) -> None:
         active = self._dbos.list_workflows(status=_ACTIVE_STATUSES, queue_name=CONTROL_QUEUE_NAME, load_input=False, load_output=False)
         for wf in active:
-            if getattr(wf, "queue_partition_key", None) == program:
+            if not hasattr(wf, "queue_partition_key"):
+                raise RailViolation("workflow_backend_error", "DBOS workflow status missing queue_partition_key; failing closed.")
+            if wf.queue_partition_key == program:
                 raise RailViolation("job_already_running", f"Program {program} already has active job {wf.workflow_id}.")
 
     def _enqueue_exclusive(self, program: str, kind: str, fn: Any, *args: Any) -> str:
         with self._enqueue_lock:
-            self._assert_no_active_job(program)
-            job_id = f"job_{secrets.token_hex(8)}"
+            try:
+                self._assert_no_active_job(program)
+                job_id = f"job_{secrets.token_hex(8)}"
+                self._wf_rt.enqueue_partitioned(
+                    CONTROL_QUEUE_NAME,
+                    fn,
+                    *args,
+                    partition_key=program,
+                    workflow_id=job_id,
+                )
+            except RailViolation:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise RailViolation("workflow_backend_error", f"Failed to enqueue durable workflow: {type(exc).__name__}") from exc
             append_audit_jsonl(self.control.audit_path, {"event": f"start_{kind}", "program": program, "job_id": job_id, "backend": "dbos"})
-            self._wf_rt.enqueue_partitioned(
-                CONTROL_QUEUE_NAME,
-                fn,
-                *args,
-                partition_key=program,
-                workflow_id=job_id,
-            )
             return job_id
 
     def enqueue_chungus(self, *, program: str, repo_slug: str, stages: list[str]) -> str:
@@ -310,6 +353,7 @@ class DBOSControlBackend:
         ]
         kind = str(out_dict.get("kind") or ("sprint_review" if "sprint_review" in str(getattr(wf, "name", "")) else "chungus"))
         err_val = out_dict.get("error") or (str(getattr(wf, "error", "")) if getattr(wf, "error", None) else "")
+        safe_err = str(_sanitize_value(str(err_val)))[:400] if err_val else ""
         completed_ms = getattr(wf, "completed_at", None)
         updated_ms = getattr(wf, "updated_at", None)
         mapped_status = _map_status(str(getattr(wf, "status", "UNKNOWN")), output)
@@ -334,7 +378,7 @@ class DBOSControlBackend:
             "meta": meta,
             "results": list(out_dict.get("results") or []),
             "steps": steps,
-            "error": str(err_val)[:400],
+            "error": safe_err,
         }
 
     def shutdown(self) -> None:
