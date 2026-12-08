@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import re
 import tempfile
+import urllib.parse
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -20,16 +22,6 @@ PHASE_RUNNING = "SPRINT_RUNNING"
 PHASE_AFTER_ACTION = "AFTER_ACTION_REVIEW"
 PHASE_REEVAL_DONE = "BACKLOG_REEVAL_DONE"
 
-VALID_PHASES = frozenset({
-    PHASE_INIT,
-    PHASE_VISION,
-    PHASE_CHUNGUS,
-    PHASE_PRE_SPRINT,
-    PHASE_RUNNING,
-    PHASE_AFTER_ACTION,
-    PHASE_REEVAL_DONE,
-})
-
 PHASE_ALLOWED_ACTIONS: dict[str, tuple[str, ...]] = {
     PHASE_INIT: ("register_program", "sync_program_state"),
     PHASE_VISION: ("lock_vision",),
@@ -41,10 +33,17 @@ PHASE_ALLOWED_ACTIONS: dict[str, tuple[str, ...]] = {
 }
 
 MUTABLE_ORACLE_KEYS = ("name", "detail", "check", "kind", "story_code")
+VALID_CHUNGUS_SEQUENCES: tuple[tuple[str, ...], ...] = (
+    ("backlog", "breakdown", "audit"),
+    ("breakdown", "audit"),
+    ("audit",),
+)
 
 _PROG_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,23}$")
-_BUNDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.html$")
+_BUNDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,140}\.html$")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
+_LOOP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 
 
 class RailViolation(Exception):
@@ -68,12 +67,8 @@ class RailViolation(Exception):
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "ok": False,
-            "error": "rail_violation",
-            "code": self.code,
-            "message": self.message,
-            "current_phase": self.current_phase,
-            "allowed_next_actions": list(self.allowed_next_actions),
+            "ok": False, "error": "rail_violation", "code": self.code, "message": self.message,
+            "current_phase": self.current_phase, "allowed_next_actions": list(self.allowed_next_actions),
             "details": self.details,
         }
 
@@ -84,6 +79,11 @@ class AuthError(Exception):
 
 def now_utc() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def canonical_sha256(obj: Any) -> str:
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
 
 
 def validate_program_code(code: str) -> str:
@@ -104,6 +104,32 @@ def validate_identifier(val: str, label: str = "id") -> str:
     cleaned = str(val or "").strip()
     if not _ID_RE.match(cleaned) or ".." in cleaned:
         raise RailViolation(f"invalid_{label}", f"Invalid {label}: {val!r}")
+    return cleaned
+
+
+def validate_repo_slug(slug: str) -> str:
+    cleaned = str(slug or "").strip()
+    if not _REPO_RE.match(cleaned) or ".." in cleaned:
+        raise RailViolation("invalid_repo_slug", f"Invalid repository slug: {slug!r}")
+    return cleaned
+
+
+def validate_loop_instance(name: str) -> str:
+    cleaned = str(name or "").strip().lower()
+    if not _LOOP_RE.match(cleaned):
+        raise RailViolation("invalid_loop_instance", f"Invalid loop instance: {name!r}")
+    return cleaned
+
+
+def validate_uat_url(url: str, allowed_hosts: tuple[str, ...]) -> str:
+    cleaned = str(url or "").strip()
+    if not cleaned:
+        return ""
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise RailViolation("invalid_uat_url", f"Invalid UAT URL: {url!r}")
+    if parsed.hostname.lower() not in {h.lower() for h in allowed_hosts}:
+        raise RailViolation("uat_host_not_allowed", f"UAT host {parsed.hostname!r} is not in allowlist {list(allowed_hosts)}.")
     return cleaned
 
 
@@ -147,26 +173,37 @@ def append_audit_jsonl(audit_path: Path, record: dict[str, Any]) -> None:
             os.fsync(handle.fileno())
 
 
+def amendment_digest(amd: dict[str, Any]) -> str:
+    return canonical_sha256({
+        "amendment_id": str(amd.get("amendment_id") or ""),
+        "oracle_id": str(amd.get("oracle_id") or ""),
+        "action": str(amd.get("action") or ""),
+        "direction": str(amd.get("direction") or ""),
+        "before": amd.get("before"),
+        "after": amd.get("after"),
+        "reason": str(amd.get("reason") or ""),
+        "evidence": str(amd.get("evidence") or ""),
+    })
+
+
 def list_pending_amendments(contract: dict[str, Any]) -> list[dict[str, Any]]:
     """Authoritative Living Oracle pending-review filter (matches sov-qa anti-gaming gate)."""
     raw = contract.get("amendments")
     if not isinstance(raw, list):
         return []
-    return [
-        a for a in raw
-        if isinstance(a, dict) and bool(a.get("needs_human_review")) and not a.get("reviewed_at")
-    ]
+    return [a for a in raw if isinstance(a, dict) and bool(a.get("needs_human_review")) and not a.get("reviewed_at")]
 
 
 def resolve_oracle_amendment_in_file(
     contract_path: Path,
     *,
     amendment_id: str,
+    expected_digest: str,
     decision: str,
     reviewer: str,
     note: str,
 ) -> dict[str, Any]:
-    """Atomically resolve a pending Living Oracle amendment under the shared <contract>.lock."""
+    """Atomically resolve a pending Living Oracle amendment after verifying its exact content digest."""
     dec = decision.strip().lower()
     if dec not in ("approve", "reject"):
         raise RailViolation("invalid_decision", "Decision must be 'approve' or 'reject'")
@@ -176,7 +213,10 @@ def resolve_oracle_amendment_in_file(
     with file_lock(contract_path):
         if not contract_path.is_file():
             raise RailViolation("contract_not_found", f"Contract not found: {contract_path.name}")
-        contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        try:
+            contract = json.loads(contract_path.read_text(encoding="utf-8"))
+        except ValueError as exc:
+            raise RailViolation("invalid_contract", f"Malformed contract JSON: {contract_path.name}") from exc
         if not isinstance(contract, dict) or not isinstance(contract.get("oracles"), list):
             raise RailViolation("invalid_contract", f"Malformed contract: {contract_path.name}")
         amds = contract.get("amendments")
@@ -187,13 +227,17 @@ def resolve_oracle_amendment_in_file(
             raise RailViolation("amendment_not_found", f"Amendment {amendment_id} not found")
         if not target.get("needs_human_review") or target.get("reviewed_at"):
             raise RailViolation("amendment_already_resolved", f"Amendment {amendment_id} is not pending review")
+        if amendment_digest(target) != expected_digest:
+            raise RailViolation("amendment_changed_since_request", f"Amendment {amendment_id} changed since approval was requested.")
 
-        reviewed_at = now_utc()
-        oid = str(target.get("oracle_id") or "")
         act = str(target.get("action") or "").lower()
+        if act not in ("amend", "deprecate"):
+            raise RailViolation("unsupported_amendment_action", f"Cannot resolve unsupported action {act!r}.")
+        oid = str(target.get("oracle_id") or "")
         oracles: list[dict[str, Any]] = contract["oracles"]
         live_oracle = next((o for o in oracles if isinstance(o, dict) and o.get("id") == oid), None)
 
+        reviewed_at = now_utc()
         if dec == "approve":
             if live_oracle is None:
                 raise RailViolation("oracle_not_found", f"Target oracle {oid} missing from contract")
@@ -202,7 +246,7 @@ def resolve_oracle_amendment_in_file(
             new_ver = int(contract.get("version") or 1) + 1
             if act == "deprecate":
                 live_oracle["status"] = "deprecated"
-            elif act == "amend":
+            else:
                 for key in MUTABLE_ORACLE_KEYS:
                     if key in after:
                         live_oracle[key] = after[key]
@@ -220,11 +264,7 @@ def resolve_oracle_amendment_in_file(
         atomic_write_json(contract_path, contract)
         remaining = list_pending_amendments(contract)
         return {
-            "ok": True,
-            "amendment_id": amendment_id,
-            "oracle_id": oid,
-            "decision": dec,
+            "ok": True, "amendment_id": amendment_id, "oracle_id": oid, "decision": dec,
             "contract_version": int(contract.get("version") or 1),
-            "remaining_pending_amendments": len(remaining),
-            "reviewed_at": reviewed_at,
+            "remaining_pending_amendments": len(remaining), "reviewed_at": reviewed_at,
         }

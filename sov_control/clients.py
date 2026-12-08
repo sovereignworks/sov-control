@@ -1,18 +1,21 @@
-"""Bounded HTTP client for sov-agile and safe filesystem views for contracts & HTML5 bundles."""
+"""Bounded HTTP client for sov-agile and safe filesystem views for contracts, auth/evidence & HTML5 bundles."""
 from __future__ import annotations
 
 import hashlib
 import json
 import os
+import re
 import stat
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .models import RailViolation, file_lock, list_pending_amendments, validate_bundle_name
+from .models import RailViolation, amendment_digest, file_lock, list_pending_amendments, validate_bundle_name
 
 _MAX_BUNDLE_BYTES = 10 * 1024 * 1024
+_UAT_AUTH_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}_uat_[a-z0-9_-]{1,40}\.json$")
+_EVIDENCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.json$")
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -33,8 +36,7 @@ class AgileRPCClient:
     def rpc(self, op: str, **args: Any) -> Any:
         body = json.dumps({"schema_version": 1, "op": op, "args": args}).encode("utf-8")
         req = urllib.request.Request(
-            f"{self.base_url}/v1/rpc",
-            data=body,
+            f"{self.base_url}/v1/rpc", data=body,
             headers={"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
             method="POST",
         )
@@ -52,51 +54,82 @@ class AgileRPCClient:
 
 
 class ContractInspector:
-    """Safe reader for Living Oracle contract files confined to oracles_dir."""
+    """Safe reader & path confiner for Living Oracle contracts, UAT auth files, and evidence JSON."""
 
-    def __init__(self, oracles_dir: Path) -> None:
+    def __init__(
+        self,
+        oracles_dir: Path,
+        *,
+        auth_dir: Path = Path("/etc/sovworks"),
+        evidence_dir: Path = Path("/var/lib/sovworks/qa/evidence"),
+    ) -> None:
         self.oracles_dir = oracles_dir.resolve()
+        self.auth_dir = auth_dir.resolve()
+        self.evidence_dir = evidence_dir.resolve()
 
     def resolve_path(self, filename_or_path: str) -> Path:
         raw = str(filename_or_path or "").strip()
-        if not raw:
-            raise RailViolation("missing_contract_path", "Oracle contract path is empty")
+        if not raw or ".." in Path(raw).parts:
+            raise RailViolation("missing_contract_path", "Oracle contract path is invalid or empty")
         cand = Path(raw)
         if not cand.is_absolute():
             cand = self.oracles_dir / cand
-        resolved = cand.resolve()
-        if not resolved.is_relative_to(self.oracles_dir) or resolved.suffix != ".json":
-            raise RailViolation("contract_outside_root", f"Oracle contract must live under {self.oracles_dir}")
-        return resolved
+        if cand.parent.resolve() != self.oracles_dir or cand.suffix != ".json":
+            raise RailViolation("contract_outside_root", f"Oracle contract must live directly under {self.oracles_dir}")
+        if cand.is_symlink():
+            raise RailViolation("contract_symlink_forbidden", "Oracle contract cannot be a symlink")
+        return self.oracles_dir / cand.name
+
+    def resolve_uat_auth_file(self, path_str: str) -> str:
+        raw = str(path_str or "").strip()
+        if not raw:
+            return ""
+        cand = Path(raw)
+        if not cand.is_absolute():
+            cand = self.auth_dir / cand
+        if cand.parent.resolve() != self.auth_dir or not _UAT_AUTH_RE.match(cand.name) or cand.is_symlink():
+            raise RailViolation("invalid_uat_auth_file", f"uat_auth_file must match *_uat_*.json directly inside {self.auth_dir}")
+        return str(self.auth_dir / cand.name)
+
+    def resolve_evidence_path(self, path_str: str) -> Path | None:
+        raw = str(path_str or "").strip()
+        if not raw:
+            return None
+        cand = Path(raw)
+        if not cand.is_absolute():
+            cand = self.evidence_dir / cand
+        if cand.parent.resolve() != self.evidence_dir or not _EVIDENCE_RE.match(cand.name) or cand.is_symlink():
+            raise RailViolation("invalid_evidence_path", f"evidence_json_path must be a non-symlink .json inside {self.evidence_dir}")
+        return self.evidence_dir / cand.name
 
     def read_summary(self, path_str: str) -> dict[str, Any]:
         cpath = self.resolve_path(path_str)
         if not cpath.is_file():
-            return {"exists": False, "path": str(cpath), "version": 0, "active_oracles": 0, "pending_amendments": []}
+            return {"exists": False, "path": str(cpath), "sha256": "", "version": 0, "active_oracles": 0, "has_history": False, "pending_amendments": []}
         with file_lock(cpath):
-            data = json.loads(cpath.read_text(encoding="utf-8"))
+            raw_bytes = cpath.read_bytes()
+        try:
+            data = json.loads(raw_bytes.decode("utf-8"))
+        except ValueError as exc:
+            raise RailViolation("invalid_contract", f"Malformed contract JSON: {cpath.name}") from exc
         if not isinstance(data, dict) or not isinstance(data.get("oracles"), list):
             raise RailViolation("invalid_contract", f"Malformed contract: {cpath.name}")
         active = [o for o in data["oracles"] if isinstance(o, dict) and str(o.get("status") or "").lower() == "active"]
         pending = list_pending_amendments(data)
         evals = data.get("evaluations") if isinstance(data.get("evaluations"), list) else []
+        amds = data.get("amendments") if isinstance(data.get("amendments"), list) else []
         latest_eval = evals[-1] if evals and isinstance(evals[-1], dict) else None
         return {
-            "exists": True,
-            "path": str(cpath),
-            "version": int(data.get("version") or 1),
-            "sprint_id": str(data.get("sprint_id") or ""),
-            "active_oracles": len(active),
+            "exists": True, "path": str(cpath), "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+            "version": int(data.get("version") or 1), "program": str(data.get("program") or ""),
+            "sprint_id": str(data.get("sprint_id") or ""), "active_oracles": len(active),
+            "has_history": bool(evals or amds or int(data.get("version") or 1) > 1),
             "pending_amendments": [
                 {
-                    "amendment_id": str(a.get("amendment_id") or ""),
-                    "oracle_id": str(a.get("oracle_id") or ""),
-                    "action": str(a.get("action") or ""),
-                    "direction": str(a.get("direction") or ""),
-                    "reason": str(a.get("reason") or "")[:300],
-                    "evidence": str(a.get("evidence") or "")[:300],
-                    "before": a.get("before"),
-                    "after": a.get("after"),
+                    "amendment_id": str(a.get("amendment_id") or ""), "oracle_id": str(a.get("oracle_id") or ""),
+                    "action": str(a.get("action") or ""), "direction": str(a.get("direction") or ""),
+                    "reason": str(a.get("reason") or "")[:300], "evidence": str(a.get("evidence") or "")[:300],
+                    "before": a.get("before"), "after": a.get("after"), "digest": amendment_digest(a),
                 }
                 for a in pending
             ],
@@ -105,32 +138,46 @@ class ContractInspector:
 
 
 class BundleGallery:
-    """Read-only safe catalog & file reader for self-contained HTML5 sprint bundles."""
+    """Read-only safe catalog & file reader for self-contained HTML5 sprint bundles (strict O_NOFOLLOW)."""
 
     def __init__(self, bundles_dir: Path, gallery_base_url: str) -> None:
         self.bundles_dir = bundles_dir.resolve()
         self.gallery_base_url = gallery_base_url.rstrip("/")
 
     def url_for(self, filename: str) -> str:
-        safe = validate_bundle_name(filename)
-        return f"{self.gallery_base_url}/bundles/{safe}"
+        return f"{self.gallery_base_url}/bundles/{validate_bundle_name(filename)}"
 
-    def read_bytes(self, filename: str) -> bytes:
+    def _open_nofollow(self, filename: str) -> tuple[int, os.stat_result]:
         safe = validate_bundle_name(filename)
-        target = (self.bundles_dir / safe).resolve()
-        if not target.is_relative_to(self.bundles_dir):
-            raise RailViolation("bundle_outside_root", "Bundle path escapes root")
+        target = self.bundles_dir / safe
         try:
             fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except OSError as exc:
             raise FileNotFoundError(safe) from exc
-        with os.fdopen(fd, "rb") as handle:
-            st = os.fstat(handle.fileno())
+        try:
+            st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_BUNDLE_BYTES:
+                os.close(fd)
                 raise FileNotFoundError(safe)
+            return fd, st
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def exists_regular(self, filename: str) -> bool:
+        try:
+            fd, _ = self._open_nofollow(filename)
+            os.close(fd)
+            return True
+        except (FileNotFoundError, RailViolation):
+            return False
+
+    def read_bytes(self, filename: str) -> bytes:
+        fd, _ = self._open_nofollow(filename)
+        with os.fdopen(fd, "rb") as handle:
             raw = handle.read(_MAX_BUNDLE_BYTES + 1)
         if len(raw) > _MAX_BUNDLE_BYTES:
-            raise FileNotFoundError(safe)
+            raise FileNotFoundError(filename)
         return raw
 
     def sha256_of(self, filename: str) -> str:
@@ -140,18 +187,12 @@ class BundleGallery:
         if not self.bundles_dir.is_dir():
             return []
         items: list[dict[str, Any]] = []
-        for entry in sorted(self.bundles_dir.iterdir(), key=lambda p: p.stat().st_mtime if p.is_file() else 0, reverse=True):
-            if entry.is_symlink() or not entry.is_file():
-                continue
+        for entry in self.bundles_dir.iterdir():
             try:
                 safe = validate_bundle_name(entry.name)
-            except RailViolation:
+                fd, st = self._open_nofollow(safe)
+                os.close(fd)
+            except (FileNotFoundError, RailViolation, OSError):
                 continue
-            st = entry.stat()
-            items.append({
-                "name": safe,
-                "url": self.url_for(safe),
-                "size_bytes": st.st_size,
-                "mtime": st.st_mtime,
-            })
-        return items
+            items.append({"name": safe, "url": self.url_for(safe), "size_bytes": st.st_size, "mtime": st.st_mtime})
+        return sorted(items, key=lambda i: i["mtime"], reverse=True)
