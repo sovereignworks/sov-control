@@ -64,12 +64,14 @@ class JobManager:
         agent_token_file: str = "/etc/sovworks/agent_token_author",
         agile_token_file: str = "/etc/sovworks/agile_token_author",
         stage_runner: StageRunner | None = None,
+        workflow_backend: Any = None,
     ) -> None:
         self.jobs_dir = state_dir.resolve() / "jobs"
         self.control = control
         self.agent_token_file = agent_token_file
         self.agile_token_file = agile_token_file
         self.stage_runner = stage_runner or _default_plan_runner
+        self.workflow_backend = workflow_backend
         self._lock = threading.Lock()
         self._active_by_program: dict[str, str] = {}
         self._reconcile_stale_jobs()
@@ -94,12 +96,21 @@ class JobManager:
 
     def get_job(self, job_id: str) -> dict[str, Any]:
         p = self._job_path(job_id)
-        if not p.is_file():
-            raise RailViolation("job_not_found", f"Job {job_id} not found.")
-        try:
-            return json.loads(p.read_text(encoding="utf-8"))
-        except ValueError as exc:
-            raise RailViolation("job_corrupt", f"Job record {job_id} is malformed.") from exc
+        if p.is_file():
+            try:
+                return json.loads(p.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise RailViolation("job_corrupt", f"Job record {job_id} is malformed.") from exc
+        if self.workflow_backend is not None:
+            try:
+                wf_job = self.workflow_backend.get_job(job_id)
+            except RailViolation:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                raise RailViolation("workflow_backend_error", f"Unable to query durable workflow {job_id}: {type(exc).__name__}") from exc
+            if wf_job is not None:
+                return wf_job
+        raise RailViolation("job_not_found", f"Job {job_id} not found.")
 
     def _reserve_slot(self, program: str, kind: str, meta: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -148,6 +159,9 @@ class JobManager:
         seq = tuple(stages) if stages is not None else ("backlog", "breakdown", "audit")
         if seq not in VALID_CHUNGUS_SEQUENCES:
             raise RailViolation("invalid_chungus_stages", f"stages must be one of {[list(s) for s in VALID_CHUNGUS_SEQUENCES]} (always ending with audit).")
+        if self.workflow_backend is not None:
+            job_id = str(self.workflow_backend.enqueue_chungus(program=code, repo_slug=str(prog["repo_slug"]), stages=list(seq)))
+            return {"ok": True, "job_id": job_id, "program": code, "kind": "chungus", "status": "running", "stages": list(seq), "backend": "dbos"}
         rec = self._reserve_slot(code, "chungus", {"stages": list(seq)})
         job_id = str(rec["job_id"])
 
@@ -188,6 +202,18 @@ class JobManager:
         code = validate_program_code(program)
         prog = self.control.assert_ready_for_sprint_review(program=code, human_feedback=human_feedback)
         sid = str(prog.get("current_sprint_id") or "")
+        if self.workflow_backend is not None:
+            job_id = str(
+                self.workflow_backend.enqueue_sprint_review(
+                    program=code,
+                    repo_slug=str(prog["repo_slug"]),
+                    sprint_id=sid,
+                    oracle_contract_path=str(prog.get("oracle_contract_path") or ""),
+                    human_feedback=human_feedback,
+                    reeval_specs=bool(reeval_specs),
+                )
+            )
+            return {"ok": True, "job_id": job_id, "program": code, "kind": "sprint_review", "status": "running", "sprint_id": sid, "backend": "dbos"}
         rec = self._reserve_slot(code, "sprint_review", {"sprint_id": sid, "reeval_specs": bool(reeval_specs)})
         job_id = str(rec["job_id"])
 
