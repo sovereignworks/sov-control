@@ -2,18 +2,33 @@
 from __future__ import annotations
 
 import importlib
+import re
 import secrets
+import threading
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from .models import RailViolation, validate_identifier
+from . import __version__
+from .models import (
+    PHASE_AFTER_ACTION,
+    PHASE_CHUNGUS,
+    PHASE_PRE_SPRINT,
+    PHASE_REEVAL_DONE,
+    RailViolation,
+    append_audit_jsonl,
+    validate_identifier,
+)
 from .state_machine import ControlPlane
 
 StageRunner = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 CONTROL_QUEUE_NAME = "control_jobs"
+_ACTIVE_STATUSES = ["PENDING", "ENQUEUED", "DELAYED"]
+_SENSITIVE_KEY_RE = re.compile(r"(token|password|passwd|secret|dsn|authorization|api[_-]?key|cookie)", re.IGNORECASE)
+_DSN_CRED_RE = re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)")
+_MAX_RESULT_STR = 2000
 
 _ACTIVE_BACKEND: DBOSControlBackend | None = None
 _WORKFLOWS: dict[str, Any] = {}
@@ -26,6 +41,23 @@ def _fmt_epoch_ms(ms: int | None) -> str | None:
         return datetime.fromtimestamp(float(ms) / 1000.0, tz=UTC).isoformat()
     except (ValueError, OSError, OverflowError):
         return None
+
+
+def _sanitize_value(value: Any, *, _depth: int = 0) -> Any:
+    if _depth > 10:
+        return "<truncated>"
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        for k, v in value.items():
+            ks = str(k)
+            out[ks] = "<redacted>" if _SENSITIVE_KEY_RE.search(ks) else _sanitize_value(v, _depth=_depth + 1)
+        return out
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_value(item, _depth=_depth + 1) for item in value[:50]]
+    if isinstance(value, str):
+        redacted = _DSN_CRED_RE.sub(r"\1***\3", value)
+        return redacted if len(redacted) <= _MAX_RESULT_STR else redacted[:_MAX_RESULT_STR] + "...<truncated>"
+    return value
 
 
 def _map_status(dbos_status: str, output: Any) -> str:
@@ -48,6 +80,11 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
             raise RuntimeError("dbos_control_backend_not_active")
         return _ACTIVE_BACKEND
 
+    @dbos_cls.step(name="sov_control_check_phase")
+    def check_phase_step(program: str, expected_phase: str) -> bool:
+        st = _require_backend().control.get_program_state(program)
+        return bool(st.get("registered")) and str(st.get("phase") or "") == expected_phase
+
     @dbos_cls.step(name="sov_control_run_stage")
     def run_stage_step(stage: str, params: dict[str, Any]) -> dict[str, Any]:
         be = _require_backend()
@@ -56,7 +93,8 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
             "agent_token_file": be.agent_token_file,
             "agile_token_file": be.agile_token_file,
         }
-        return dict(be.stage_runner(stage, full_params))
+        raw = dict(be.stage_runner(stage, full_params))
+        return dict(_sanitize_value(raw))
 
     @dbos_cls.step(name="sov_control_find_planned_sprint")
     def find_planned_sprint_step(program: str, exclude_sprint_id: str = "") -> str:
@@ -75,29 +113,54 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
 
     @dbos_cls.step(name="sov_control_complete_chungus")
     def complete_chungus_step(program: str, sprint_id: str) -> dict[str, Any]:
-        return _require_backend().control.complete_chungus(program=program, sprint_id=sprint_id)
+        be = _require_backend()
+        st = be.control.get_program_state(program)
+        # Idempotent on crash recovery if phase already transitioned before checkpoint commit
+        if str(st.get("phase") or "") == PHASE_PRE_SPRINT and str(st.get("current_sprint_id") or "") == sprint_id:
+            return st
+        return be.control.complete_chungus(program=program, sprint_id=sprint_id)
 
     @dbos_cls.step(name="sov_control_complete_sprint_review")
     def complete_sprint_review_step(program: str, expected_sprint_id: str, next_sprint_id: str) -> dict[str, Any]:
-        return _require_backend().control.complete_sprint_review(
+        be = _require_backend()
+        st = be.control.get_program_state(program)
+        if str(st.get("phase") or "") == PHASE_REEVAL_DONE:
+            return st
+        return be.control.complete_sprint_review(
             program=program, expected_sprint_id=expected_sprint_id, next_sprint_id=next_sprint_id,
+        )
+
+    @dbos_cls.step(name="sov_control_audit_job_finish")
+    def audit_job_finish_step(program: str, kind: str, status: str, error: str = "") -> None:
+        be = _require_backend()
+        append_audit_jsonl(
+            be.control.audit_path,
+            {"event": f"finish_{kind}", "program": program, "status": status, "error": error[:200], "backend": "dbos"},
         )
 
     @dbos_cls.workflow(name="sov_control_chungus_workflow")
     def chungus_workflow(program: str, repo_slug: str, stages: list[str]) -> dict[str, Any]:
+        meta = {"stages": list(stages)}
+        if not check_phase_step(program, PHASE_CHUNGUS):
+            audit_job_finish_step(program, "chungus", "failed", "phase_changed_before_execution")
+            return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": [], "error": "phase_changed_before_execution"}
         results: list[dict[str, Any]] = []
         for st in stages:
             dbos_cls.set_event("progress", {"program": program, "kind": "chungus", "stage": st})
             res = run_stage_step(st, {"program": program, "repo_slug": repo_slug})
             results.append(res)
             if not res.get("ok"):
-                return {"status": "failed", "program": program, "kind": "chungus", "results": results, "error": f"stage_{st}_failed"}
+                err = f"stage_{st}_failed"
+                audit_job_finish_step(program, "chungus", "failed", err)
+                return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": results, "error": err}
         planned_sid = find_planned_sprint_step(program, "")
         if not planned_sid:
-            return {"status": "failed", "program": program, "kind": "chungus", "results": results, "error": "no_planned_sprint_after_audit"}
+            audit_job_finish_step(program, "chungus", "failed", "no_planned_sprint_after_audit")
+            return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": results, "error": "no_planned_sprint_after_audit"}
         complete_chungus_step(program, planned_sid)
+        audit_job_finish_step(program, "chungus", "succeeded", "")
         dbos_cls.set_event("progress", {"program": program, "kind": "chungus", "stage": "completed", "sprint_id": planned_sid})
-        return {"status": "succeeded", "program": program, "kind": "chungus", "sprint_id": planned_sid, "results": results, "error": ""}
+        return {"status": "succeeded", "program": program, "kind": "chungus", "meta": meta, "sprint_id": planned_sid, "results": results, "error": ""}
 
     @dbos_cls.workflow(name="sov_control_sprint_review_workflow")
     def sprint_review_workflow(
@@ -108,6 +171,10 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
         human_feedback: str,
         reeval_specs: bool,
     ) -> dict[str, Any]:
+        meta = {"sprint_id": sprint_id, "reeval_specs": bool(reeval_specs)}
+        if not check_phase_step(program, PHASE_AFTER_ACTION):
+            audit_job_finish_step(program, "sprint_review", "failed", "phase_changed_before_execution")
+            return {"status": "failed", "program": program, "kind": "sprint_review", "meta": meta, "results": [], "error": "phase_changed_before_execution"}
         dbos_cls.set_event("progress", {"program": program, "kind": "sprint_review", "sprint_id": sprint_id, "stage": "sprint-review"})
         fb = human_feedback.strip()
         if reeval_specs:
@@ -124,11 +191,13 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
         )
         results = [res]
         if not res.get("ok"):
-            return {"status": "failed", "program": program, "kind": "sprint_review", "results": results, "error": "sprint_review_failed"}
+            audit_job_finish_step(program, "sprint_review", "failed", "sprint_review_failed")
+            return {"status": "failed", "program": program, "kind": "sprint_review", "meta": meta, "results": results, "error": "sprint_review_failed"}
         next_sid = find_planned_sprint_step(program, sprint_id)
         complete_sprint_review_step(program, sprint_id, next_sid)
+        audit_job_finish_step(program, "sprint_review", "succeeded", "")
         dbos_cls.set_event("progress", {"program": program, "kind": "sprint_review", "stage": "completed", "next_sprint_id": next_sid})
-        return {"status": "succeeded", "program": program, "kind": "sprint_review", "next_sprint_id": next_sid, "results": results, "error": ""}
+        return {"status": "succeeded", "program": program, "kind": "sprint_review", "meta": meta, "next_sprint_id": next_sid, "results": results, "error": ""}
 
     _WORKFLOWS["chungus"] = chungus_workflow
     _WORKFLOWS["sprint_review"] = sprint_review_workflow
@@ -148,7 +217,7 @@ class DBOSControlBackend:
         stage_runner: StageRunner,
         agent_token_file: str,
         agile_token_file: str,
-        app_version: str = "sov-control-v1",
+        app_version: str | None = None,
     ) -> None:
         global _ACTIVE_BACKEND
         try:
@@ -159,6 +228,7 @@ class DBOSControlBackend:
 
         self._dbos = dbos_mod.DBOS
         self._wf_rt = wf_rt
+        self._enqueue_lock = threading.Lock()
         self.control = control
         self.stage_runner = stage_runner
         self.agent_token_file = agent_token_file
@@ -172,29 +242,32 @@ class DBOSControlBackend:
             dsn=dsn,
             dsn_file=dsn_file,
             schema=schema,
-            app_version=app_version,
+            app_version=app_version or f"sov-control-{__version__}",
         )
         wf_rt.make_queue(CONTROL_QUEUE_NAME, partition_concurrency=1)
 
     def _assert_no_active_job(self, program: str) -> None:
-        active = self._dbos.list_workflows(status=["PENDING", "ENQUEUED"], queue_name=CONTROL_QUEUE_NAME)
+        active = self._dbos.list_workflows(status=_ACTIVE_STATUSES, queue_name=CONTROL_QUEUE_NAME, load_input=False, load_output=False)
         for wf in active:
             if getattr(wf, "queue_partition_key", None) == program:
                 raise RailViolation("job_already_running", f"Program {program} already has active job {wf.workflow_id}.")
 
+    def _enqueue_exclusive(self, program: str, kind: str, fn: Any, *args: Any) -> str:
+        with self._enqueue_lock:
+            self._assert_no_active_job(program)
+            job_id = f"job_{secrets.token_hex(8)}"
+            append_audit_jsonl(self.control.audit_path, {"event": f"start_{kind}", "program": program, "job_id": job_id, "backend": "dbos"})
+            self._wf_rt.enqueue_partitioned(
+                CONTROL_QUEUE_NAME,
+                fn,
+                *args,
+                partition_key=program,
+                workflow_id=job_id,
+            )
+            return job_id
+
     def enqueue_chungus(self, *, program: str, repo_slug: str, stages: list[str]) -> str:
-        self._assert_no_active_job(program)
-        job_id = f"job_{secrets.token_hex(8)}"
-        self._wf_rt.enqueue_partitioned(
-            CONTROL_QUEUE_NAME,
-            self._workflows["chungus"],
-            program,
-            repo_slug,
-            stages,
-            partition_key=program,
-            workflow_id=job_id,
-        )
-        return job_id
+        return self._enqueue_exclusive(program, "chungus", self._workflows["chungus"], program, repo_slug, stages)
 
     def enqueue_sprint_review(
         self,
@@ -206,10 +279,9 @@ class DBOSControlBackend:
         human_feedback: str,
         reeval_specs: bool,
     ) -> str:
-        self._assert_no_active_job(program)
-        job_id = f"job_{secrets.token_hex(8)}"
-        self._wf_rt.enqueue_partitioned(
-            CONTROL_QUEUE_NAME,
+        return self._enqueue_exclusive(
+            program,
+            "sprint_review",
             self._workflows["sprint_review"],
             program,
             repo_slug,
@@ -217,20 +289,17 @@ class DBOSControlBackend:
             oracle_contract_path,
             human_feedback,
             bool(reeval_specs),
-            partition_key=program,
-            workflow_id=job_id,
         )
-        return job_id
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         jid = validate_identifier(job_id, "job_id")
-        wfs = self._dbos.list_workflows(workflow_ids=[jid])
+        wfs = self._dbos.list_workflows(workflow_ids=[jid], load_input=False, load_output=True)
         if not wfs:
             return None
         wf = wfs[0]
         output = getattr(wf, "output", None)
         out_dict = output if isinstance(output, dict) else {}
-        steps_raw = self._dbos.list_workflow_steps(jid)
+        steps_raw = self._dbos.list_workflow_steps(jid, load_output=False)
         steps = [
             {
                 "function_id": s.get("function_id") if isinstance(s, dict) else getattr(s, "function_id", 0),
@@ -241,17 +310,28 @@ class DBOSControlBackend:
         ]
         kind = str(out_dict.get("kind") or ("sprint_review" if "sprint_review" in str(getattr(wf, "name", "")) else "chungus"))
         err_val = out_dict.get("error") or (str(getattr(wf, "error", "")) if getattr(wf, "error", None) else "")
+        completed_ms = getattr(wf, "completed_at", None)
+        updated_ms = getattr(wf, "updated_at", None)
+        mapped_status = _map_status(str(getattr(wf, "status", "UNKNOWN")), output)
+        finished_at = _fmt_epoch_ms(completed_ms) or (_fmt_epoch_ms(updated_ms) if mapped_status != "running" else None)
+        meta: dict[str, Any] = {
+            "queue": CONTROL_QUEUE_NAME,
+            "workflow_name": str(getattr(wf, "name", "")),
+        }
+        extra_meta = out_dict.get("meta")
+        if isinstance(extra_meta, dict):
+            meta.update(extra_meta)
         return {
             "job_id": jid,
             "program": str(out_dict.get("program") or getattr(wf, "queue_partition_key", "") or ""),
             "kind": kind,
-            "status": _map_status(str(getattr(wf, "status", "UNKNOWN")), output),
+            "status": mapped_status,
             "backend": "dbos",
             "schema": self.schema,
             "recovery_attempts": int(getattr(wf, "recovery_attempts", 0) or 0),
             "started_at": _fmt_epoch_ms(getattr(wf, "created_at", None)),
-            "finished_at": _fmt_epoch_ms(getattr(wf, "completed_at", None)),
-            "meta": {"queue": CONTROL_QUEUE_NAME, "workflow_name": str(getattr(wf, "name", ""))},
+            "finished_at": finished_at,
+            "meta": meta,
             "results": list(out_dict.get("results") or []),
             "steps": steps,
             "error": str(err_val)[:400],
@@ -260,6 +340,7 @@ class DBOSControlBackend:
     def shutdown(self) -> None:
         global _ACTIVE_BACKEND
         try:
+            # Stop DBOS worker threads before clearing _ACTIVE_BACKEND so in-flight steps finish cleanly
             self._runtime.shutdown()
         finally:
             if _ACTIVE_BACKEND is self:

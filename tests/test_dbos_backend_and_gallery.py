@@ -15,7 +15,7 @@ from typing import Any
 from sov_control.clients import BundleGallery, ContractInspector
 from sov_control.jobs import JobManager
 from sov_control.mcp_server import make_gallery_server
-from sov_control.models import PHASE_CHUNGUS, PHASE_PRE_SPRINT
+from sov_control.models import PHASE_CHUNGUS, PHASE_PRE_SPRINT, RailViolation
 from sov_control.state_machine import ControlPlane
 from sov_control.workflow_backend import DBOSControlBackend
 
@@ -38,9 +38,10 @@ class _FakeAgile:
 
 
 class _FakeWorkflowBackend:
-    def __init__(self) -> None:
+    def __init__(self, *, fail_get: bool = False) -> None:
         self.enqueued: list[tuple[str, dict[str, Any]]] = []
         self.jobs: dict[str, dict[str, Any]] = {}
+        self.fail_get = fail_get
 
     def enqueue_chungus(self, *, program: str, repo_slug: str, stages: list[str]) -> str:
         jid = "job_dbos_chungus_1"
@@ -62,10 +63,14 @@ class _FakeWorkflowBackend:
         return jid
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
+        if self.fail_get:
+            raise RuntimeError("pg_down")
         return self.jobs.get(job_id)
 
 
 class _FakeInspector:
+    schemas = ("wf_control", "wf_qa")
+
     def render_index_html(self, *, schema_filter: str = "", gallery_base_url: str = "") -> str:
         if schema_filter == "BAD!":
             raise ValueError("invalid_schema")
@@ -95,17 +100,27 @@ def _make_control(root: Path, *, allow_cockpit_confirm: bool = True) -> tuple[Co
 
 
 class TestDBOSBackendAndGallery(unittest.TestCase):
-    def test_job_manager_delegates_to_workflow_backend(self) -> None:
+    def test_job_manager_delegates_and_preserves_legacy_file_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ctrl, _, _ = _make_control(root)
             self.assertEqual(ctrl.get_program_state("CODEX")["phase"], PHASE_CHUNGUS)
-            fake_be = _FakeWorkflowBackend()
+            jobs_dir = root / "state" / "jobs"
+            jobs_dir.mkdir(parents=True, exist_ok=True)
+            (jobs_dir / "job_legacy001.json").write_text(
+                json.dumps({"job_id": "job_legacy001", "program": "CODEX", "kind": "chungus", "status": "succeeded"}),
+                encoding="utf-8",
+            )
+            fake_be = _FakeWorkflowBackend(fail_get=True)
             jobs = JobManager(state_dir=root / "state", control=ctrl, workflow_backend=fake_be)
+            # Legacy file-backed job still readable even if DBOS backend is temporarily down
+            legacy = jobs.get_job("job_legacy001")
+            self.assertEqual(legacy["status"], "succeeded")
+
+            fake_be.fail_get = False
             started = jobs.start_chungus(program="CODEX", stages=["backlog", "breakdown", "audit"])
             self.assertTrue(started["ok"])
             self.assertEqual(started["backend"], "dbos")
-            self.assertEqual(started["job_id"], "job_dbos_chungus_1")
             fetched = jobs.get_job("job_dbos_chungus_1")
             self.assertEqual(fetched["status"], "succeeded")
             self.assertEqual(fetched["backend"], "dbos")
@@ -122,9 +137,14 @@ class TestDBOSBackendAndGallery(unittest.TestCase):
                 base = f"http://127.0.0.1:{port}"
                 with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
                     idx = resp.read().decode("utf-8")
+                    csp = resp.headers.get("Content-Security-Policy", "")
                     self.assertEqual(resp.status, 200)
                     self.assertIn("/workflows", idx)
-                    self.assertIn("default-src 'none'", resp.headers.get("Content-Security-Policy", ""))
+                    self.assertIn("wf_control", idx)
+                    self.assertNotIn("wf_council", idx)
+                    self.assertIn("default-src 'none'", csp)
+                    self.assertIn("base-uri 'none'", csp)
+                    self.assertIn("form-action 'none'", csp)
 
                 with urllib.request.urlopen(f"{base}/workflows?schema=wf_control", timeout=5) as resp:
                     body = resp.read().decode("utf-8")
@@ -144,6 +164,10 @@ class TestDBOSBackendAndGallery(unittest.TestCase):
                     urllib.request.urlopen(f"{base}/workflows/wf_control/missing", timeout=5)
                 self.assertEqual(ctx404.exception.code, 404)
 
+                with self.assertRaises(urllib.error.HTTPError) as ctx_dbl:
+                    urllib.request.urlopen(f"{base}//x/confirm/apr_123", timeout=5)
+                self.assertEqual(ctx_dbl.exception.code, 404)
+
                 req = urllib.request.Request(f"{base}/workflows", data=b"{}", method="POST")
                 with self.assertRaises(urllib.error.HTTPError) as ctx405:
                     urllib.request.urlopen(req, timeout=5)
@@ -157,15 +181,24 @@ class TestDBOSBackendAndGallery(unittest.TestCase):
         importlib.util.find_spec("dbos") is not None and importlib.util.find_spec("sov_workflow") is not None,
         "dbos + sov_workflow not installed in zero-dep CI",
     )
-    def test_real_dbos_chungus_workflow_end_to_end(self) -> None:
+    def test_real_dbos_chungus_redaction_and_double_enqueue_guard(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             ctrl, _, _ = _make_control(root)
             stages_called: list[str] = []
+            gate = threading.Event()
 
             def _runner(stage: str, params: dict[str, Any]) -> dict[str, Any]:
                 stages_called.append(stage)
-                return {"ok": True, "stage": stage, "program": params["program"]}
+                if stage == "backlog":
+                    gate.wait(timeout=5.0)
+                return {
+                    "ok": True,
+                    "stage": stage,
+                    "program": params["program"],
+                    "api_key": "should-never-persist",
+                    "dsn_note": "postgresql://u:secretpw@127.0.0.1/db",
+                }
 
             be = DBOSControlBackend(
                 dsn=f"sqlite:///{root / 'ctrl_dbos.sqlite'}",
@@ -180,6 +213,12 @@ class TestDBOSBackendAndGallery(unittest.TestCase):
                 jobs = JobManager(state_dir=root / "state", control=ctrl, workflow_backend=be)
                 started = jobs.start_chungus(program="CODEX", stages=["backlog", "breakdown", "audit"])
                 jid = started["job_id"]
+                # Second concurrent enqueue for same program MUST be rejected!
+                with self.assertRaises(RailViolation) as dup_ctx:
+                    jobs.start_chungus(program="CODEX", stages=["backlog", "breakdown", "audit"])
+                self.assertEqual(dup_ctx.exception.code, "job_already_running")
+
+                gate.set()
                 deadline = time.monotonic() + 15.0
                 rec: dict[str, Any] = {}
                 while time.monotonic() < deadline:
@@ -190,8 +229,13 @@ class TestDBOSBackendAndGallery(unittest.TestCase):
                 self.assertEqual(rec.get("status"), "succeeded", f"unexpected job rec: {json.dumps(rec)}")
                 self.assertEqual(stages_called, ["backlog", "breakdown", "audit"])
                 self.assertEqual(ctrl.get_program_state("CODEX")["phase"], PHASE_PRE_SPRINT)
-                self.assertGreaterEqual(len(rec.get("steps") or []), 5)
+                self.assertEqual(rec["meta"]["stages"], ["backlog", "breakdown", "audit"])
+                blob = json.dumps(rec)
+                self.assertNotIn("should-never-persist", blob)
+                self.assertNotIn("secretpw", blob)
+                self.assertGreaterEqual(len(rec.get("steps") or []), 6)
             finally:
+                gate.set()
                 be.shutdown()
 
 

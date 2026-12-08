@@ -279,7 +279,7 @@ def make_control_server(
     return ThreadingHTTPServer((host, port), ControlHandler)
 
 
-def _render_gallery_index(control: ControlPlane, gallery: BundleGallery, *, has_workflows: bool = False) -> str:
+def _render_gallery_index(control: ControlPlane, gallery: BundleGallery, *, wf_schemas: tuple[str, ...] = ()) -> str:
     prog_cards = []
     for p in control.list_programs():
         try:
@@ -302,11 +302,12 @@ def _render_gallery_index(control: ControlPlane, gallery: BundleGallery, *, has_
         f'<tr><td><a href="{html.escape(b["url"])}">{html.escape(b["name"])}</a></td><td>{b["size_bytes"] // 1024} KB</td></tr>'
         for b in gallery.list_bundles()
     )
+    schema_list = ", ".join(f"<code>{html.escape(s)}</code>" for s in wf_schemas)
     wf_banner = (
         f'<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px">'
-        f'<div><strong>Durable Workflows (DBOS · PG17)</strong><div class="muted">Inspect live &amp; historical checkpointed runs across <code>wf_control</code>, <code>wf_qa</code>, and <code>wf_council</code>.</div></div>'
+        f'<div><strong>Durable Workflows (DBOS · PG17)</strong><div class="muted">Read-only metadata view across {schema_list}.</div></div>'
         f'<a class="btn" href="{html.escape(gallery.gallery_base_url.rstrip("/"))}/workflows">Open Workflows Inspector &rarr;</a></div></div>'
-        if has_workflows
+        if wf_schemas
         else ""
     )
     approval_note = (
@@ -398,16 +399,16 @@ def make_gallery_server(
                 self.wfile.write(raw)
 
         def _handle_read(self, *, head_only: bool) -> None:
-            ui_csp = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
+            ui_csp = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
             bundle_csp = "sandbox allow-scripts; frame-ancestors 'none'"
             try:
-                parsed = urllib.parse.urlsplit(self.path)
-                path = parsed.path
-                if path in ("/", "/index.html"):
-                    self._send_html(200, _render_gallery_index(control, gallery, has_workflows=workflow_inspector is not None), csp=ui_csp, head_only=head_only)
+                if self.path in ("/", "/index.html"):
+                    schemas = tuple(getattr(workflow_inspector, "schemas", ("workflows",))) if workflow_inspector is not None else ()
+                    self._send_html(200, _render_gallery_index(control, gallery, wf_schemas=schemas), csp=ui_csp, head_only=head_only)
                     return
-                if path == "/workflows" and workflow_inspector is not None:
-                    qs = urllib.parse.parse_qs(parsed.query)
+                if workflow_inspector is not None and (self.path == "/workflows" or self.path.startswith("/workflows?")):
+                    query = self.path.split("?", 1)[1] if "?" in self.path else ""
+                    qs = urllib.parse.parse_qs(query)
                     schema_filter = str((qs.get("schema") or [""])[0]).strip()
                     try:
                         body = workflow_inspector.render_index_html(schema_filter=schema_filter, gallery_base_url=gallery.gallery_base_url)
@@ -415,27 +416,29 @@ def make_gallery_server(
                     except ValueError:
                         self._send_html(400, "<h1>Invalid workflow schema filter</h1>", csp=ui_csp, head_only=head_only)
                     return
-                if path.startswith("/workflows/") and workflow_inspector is not None:
-                    parts = [urllib.parse.unquote(p) for p in path[len("/workflows/"):].split("/") if p]
-                    if len(parts) == 2:
-                        try:
-                            detail_html = workflow_inspector.render_detail_html(parts[0], parts[1], gallery_base_url=gallery.gallery_base_url)
-                        except ValueError:
-                            detail_html = None
-                        if detail_html is not None:
-                            self._send_html(200, detail_html, csp=ui_csp, head_only=head_only)
-                            return
+                if workflow_inspector is not None and self.path.startswith("/workflows/"):
+                    raw_rest = self.path[len("/workflows/"):]
+                    if "?" not in raw_rest:
+                        parts = [urllib.parse.unquote(p) for p in raw_rest.split("/") if p]
+                        if len(parts) == 2:
+                            try:
+                                detail_html = workflow_inspector.render_detail_html(parts[0], parts[1], gallery_base_url=gallery.gallery_base_url)
+                            except ValueError:
+                                detail_html = None
+                            if detail_html is not None:
+                                self._send_html(200, detail_html, csp=ui_csp, head_only=head_only)
+                                return
                     self._send_html(404, "<h1>Workflow not found</h1>", csp=ui_csp, head_only=head_only)
                     return
-                if path.startswith("/bundles/"):
-                    name = urllib.parse.unquote(path[len("/bundles/"):])
+                if self.path.startswith("/bundles/"):
+                    name = urllib.parse.unquote(self.path[len("/bundles/"):])
                     try:
                         self._send_html(200, gallery.read_bytes(name), csp=bundle_csp, head_only=head_only)
                     except (FileNotFoundError, RailViolation):
                         self._send_html(404, "<h1>Bundle not found</h1>", csp=ui_csp, head_only=head_only)
                     return
-                if path.startswith("/confirm/"):
-                    aid = urllib.parse.unquote(path[len("/confirm/"):])
+                if self.path.startswith("/confirm/"):
+                    aid = urllib.parse.unquote(self.path[len("/confirm/"):])
                     try:
                         rec = control.get_approval(aid)
                         self._send_html(200, _render_approval_inspection_page(rec), csp=ui_csp, head_only=head_only)

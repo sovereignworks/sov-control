@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
 import threading
 import urllib.error
@@ -126,15 +127,25 @@ def main(argv: list[str] | None = None) -> int:
     if wf_backend is not None:
         print(f"[sov-control] DBOS Transact durable workflow backend active (schema={args.dbos_schema})", flush=True)
     print(f"[sov-control] MCP/API on {args.host}:{args.port}, Read-Only HTML5 Gallery on {args.gallery_host}:{args.gallery_port}", flush=True)
+
+    def _on_sigterm(_signum: int, _frame: object) -> None:
+        threading.Thread(target=ctrl_srv.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
     try:
         ctrl_srv.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
-        ctrl_srv.shutdown()
-        gal_srv.shutdown()
-        if wf_inspector is not None:
-            wf_inspector.close()
-        if wf_backend is not None:
-            wf_backend.shutdown()
+        for cleanup in (
+            ctrl_srv.shutdown,
+            gal_srv.shutdown,
+            wf_inspector.close if wf_inspector is not None else None,
+            wf_backend.shutdown if wf_backend is not None else None,
+        ):
+            if cleanup is not None:
+                try:
+                    cleanup()
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[sov-control] cleanup warning: {type(exc).__name__}", file=sys.stderr, flush=True)
     return 0
