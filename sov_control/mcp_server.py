@@ -43,17 +43,17 @@ TOOL_CATALOG: list[dict[str, Any]] = [
 ]
 
 COCKPIT_CONFIRM_TOOLS = frozenset({"confirm_approval", "resume_paused_sprint"})
-HUMAN_ONLY_TOOLS = frozenset({"confirm_approval", "resume_paused_sprint", "sync_program_state"})
-COCKPIT_TOOLS = frozenset(t["name"] for t in TOOL_CATALOG if t["name"] not in HUMAN_ONLY_TOOLS)
+PRIVILEGED_TOOLS = frozenset({"confirm_approval", "resume_paused_sprint", "sync_program_state"})
+COCKPIT_TOOLS = frozenset(t["name"] for t in TOOL_CATALOG if t["name"] not in PRIVILEGED_TOOLS)
 HUMAN_TOOLS = frozenset(t["name"] for t in TOOL_CATALOG)
 
 
 def _allowed_tools_for(scope: str, control: ControlPlane) -> frozenset[str]:
     if scope == "human":
         return HUMAN_TOOLS
-    if control.allow_cockpit_confirm and scope == "cockpit":
-        return COCKPIT_TOOLS | COCKPIT_CONFIRM_TOOLS
-    return COCKPIT_TOOLS
+    if scope == "cockpit":
+        return (COCKPIT_TOOLS | COCKPIT_CONFIRM_TOOLS) if control.allow_cockpit_confirm else COCKPIT_TOOLS
+    return frozenset()
 
 
 def _jrpc_err(ident: Any, code: int, message: str) -> dict[str, Any]:

@@ -10,7 +10,7 @@ from typing import Any
 from sov_control.clients import BundleGallery, ContractInspector
 from sov_control.jobs import JobManager
 from sov_control.mcp_server import handle_mcp_payload
-from sov_control.models import PHASE_PRE_SPRINT, PHASE_RUNNING, RailViolation
+from sov_control.models import PHASE_PRE_SPRINT, PHASE_RUNNING, AuthError, RailViolation
 from sov_control.state_machine import ControlPlane
 
 
@@ -87,6 +87,25 @@ class TestCockpitConfirmAndResume(unittest.TestCase):
                 scope="cockpit", principal="neon",
             )
             self.assertEqual(st2, 403)
+            st3, _ = handle_mcp_payload(
+                ctrl, jobs,
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "resume_paused_sprint", "arguments": {"program": "CODEX", "reason": "fix"}}},
+                scope="cockpit", principal="neon",
+            )
+            self.assertEqual(st3, 403)
+            # Pin state-machine layer directly too (not just MCP dispatch).
+            with self.assertRaises(AuthError):
+                ctrl.confirm_approval(scope="cockpit", principal="neon", approval_id=req["approval_id"], decision="approve", reviewer="mark", note="go")
+            with self.assertRaises(AuthError):
+                ctrl.resume_paused_sprint(scope="cockpit", principal="neon", program="CODEX", reason="fix")
+            with self.assertRaises(AuthError):
+                ctrl.build_after_action(scope="cockpit", program="CODEX", finalize=True)
+
+            # Direct human confirmation records confirmation_mode='human_direct' and unprefixed quote.
+            ok_h = ctrl.confirm_approval(scope="human", principal="mark-cli", approval_id=req["approval_id"], decision="approve", reviewer="mark", note="LGTM")
+            self.assertTrue(ok_h["ok"])
+            audit = [json.loads(ln) for ln in (Path(td) / "state" / "audit.jsonl").read_text().splitlines() if ln.strip()]
+            self.assertTrue(any(e.get("event") == "confirm_approval" and e.get("confirmation_mode") == "human_direct" for e in audit))
 
     def test_opt_in_cockpit_confirm_and_resume_preserve_all_rails_and_sha_pins(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -98,13 +117,31 @@ class TestCockpitConfirmAndResume(unittest.TestCase):
             self.assertIn("resume_paused_sprint", names)
             self.assertNotIn("sync_program_state", names)
 
-            # sync_program_state stays human-only even with allow_cockpit_confirm=True.
+            # Unknown scopes fail closed with empty tools/list and 403 even with allow_cockpit_confirm=True.
+            for bad_scope in ("agent", "", "Cockpit"):
+                st_u, resp_u = handle_mcp_payload(ctrl, jobs, {"jsonrpc": "2.0", "id": 10, "method": "tools/list"}, scope=bad_scope, principal="x")
+                self.assertEqual(st_u, 200)
+                self.assertEqual(resp_u["result"]["tools"], [])  # type: ignore[index]
+                st_c, _ = handle_mcp_payload(ctrl, jobs, {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "list_programs", "arguments": {}}}, scope=bad_scope, principal="x")
+                self.assertEqual(st_c, 403)
+
+            # sync_program_state and finalize=True stay strictly human-only even with allow_cockpit_confirm=True.
             st_sync, _ = handle_mcp_payload(
                 ctrl, jobs,
                 {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "sync_program_state", "arguments": {}}},
                 scope="cockpit", principal="neon",
             )
             self.assertEqual(st_sync, 403)
+            with self.assertRaises(AuthError):
+                ctrl.build_after_action(scope="cockpit", program="CODEX", finalize=True)
+
+            # resume_paused_sprint rejects wrong phase (PRE_SPRINT_REVIEW) and empty reason.
+            with self.assertRaises(RailViolation) as ctx_ph:
+                ctrl.resume_paused_sprint(scope="cockpit", principal="neon", program="CODEX", reason="too early")
+            self.assertEqual(ctx_ph.exception.code, "invalid_phase_transition")
+            with self.assertRaises(RailViolation) as ctx_empty:
+                ctrl.resume_paused_sprint(scope="cockpit", principal="neon", program="CODEX", reason="   ")
+            self.assertEqual(ctx_empty.exception.code, "missing_reason")
 
             # Tampered HTML still fails SHA-256 verification even when cockpit confirms.
             req = ctrl.request_sprint_approval(program="CODEX", sprint_id="sp-2")
@@ -114,7 +151,7 @@ class TestCockpitConfirmAndResume(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "pre_sprint_html_tampered")
             self.assertEqual(ctrl.get_program_state("CODEX")["phase"], PHASE_PRE_SPRINT)
 
-            # Fresh request + untampered confirm succeeds via cockpit MCP and triggers loop.
+            # Fresh request + untampered confirm succeeds via cockpit MCP with downstream delegation marker.
             req2 = ctrl.request_sprint_approval(program="CODEX", sprint_id="sp-2")
             st_ok, ok_resp = handle_mcp_payload(
                 ctrl, jobs,
@@ -126,26 +163,58 @@ class TestCockpitConfirmAndResume(unittest.TestCase):
             self.assertTrue(payload["ok"])
             self.assertEqual(payload["phase"], PHASE_RUNNING)
             self.assertEqual(len(triggers), 1)
+            sign_calls = [kw for op, kw in agile.calls if op == "sign_approval"]
+            self.assertTrue(sign_calls[-1]["verbatim_quote"].startswith("[cockpit_delegated:neon] "))
 
-            # resume_paused_sprint rejects an active (non-paused) sprint, then resumes when paused.
+            # resume_paused_sprint rejects an active sprint when no prior trigger warning exists.
             with self.assertRaises(RailViolation) as ctx2:
                 ctrl.resume_paused_sprint(scope="cockpit", principal="neon", program="CODEX", reason="fixed")
             self.assertEqual(ctx2.exception.code, "invalid_sprint_status")
 
+            # Hook failure on resume is recorded in audit and allows idempotent re-trigger retry while active.
             agile.sprint_status = "paused"
-            st_res, res_resp = handle_mcp_payload(
+            fail_once = {"fail": True}
+
+            def flaky_hook(inst: str, sid: str, cp: Path) -> None:
+                if fail_once["fail"]:
+                    fail_once["fail"] = False
+                    raise RuntimeError("transient_systemd_err")
+                triggers.append((inst, sid, cp))
+
+            ctrl.sprint_start_hook = flaky_hook
+            r_fail = ctrl.resume_paused_sprint(scope="cockpit", principal="neon", program="CODEX", reason="Fixed venv")
+            self.assertIn("transient_systemd_err", r_fail["loop_trigger_warning"])
+            self.assertEqual(agile.sprint_status, "active")
+
+            # Idempotent retry succeeds without calling resume_sprint a second time.
+            resume_count_before = sum(1 for op, _ in agile.calls if op == "resume_sprint")
+            st_retry, retry_resp = handle_mcp_payload(
                 ctrl, jobs,
-                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "resume_paused_sprint", "arguments": {"program": "CODEX", "reason": "Fixed sov-apps venv permissions"}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "resume_paused_sprint", "arguments": {"program": "CODEX", "reason": "Retry loop trigger"}}},
                 scope="cockpit", principal="neon",
             )
-            self.assertEqual(st_res, 200)
-            res_payload = json.loads(res_resp["result"]["content"][0]["text"])  # type: ignore[index]
-            self.assertTrue(res_payload["resumed"])
-            self.assertEqual(agile.sprint_status, "active")
+            self.assertEqual(st_retry, 200)
+            retry_payload = json.loads(retry_resp["result"]["content"][0]["text"])  # type: ignore[index]
+            self.assertTrue(retry_payload["retrying_trigger"])
+            self.assertEqual(retry_payload["loop_trigger_warning"], "")
+            self.assertEqual(sum(1 for op, _ in agile.calls if op == "resume_sprint"), resume_count_before)
             self.assertEqual(len(triggers), 2)
+
+            # Cockpit oracle_resolution confirm works end-to-end when pending amendment exists.
+            cpath = Path(td) / "oracles" / "codex-sp2.json"
+            cdata = json.loads(cpath.read_text(encoding="utf-8"))
+            cdata["amendments"].append({
+                "amendment_id": "AMD-001", "oracle_id": "ORC-01", "action": "amend", "direction": "tightened",
+                "reason": "better", "evidence": "live", "needs_human_review": True, "after": {"detail": "tight"},
+            })
+            cpath.write_text(json.dumps(cdata), encoding="utf-8")
+            o_req = ctrl.request_oracle_resolution(program="CODEX", amendment_id="AMD-001", proposed_decision="approve", rationale="Mark approved in chat")
+            o_res = ctrl.confirm_approval(scope="cockpit", principal="neon", approval_id=o_req["approval_id"], decision="approve", reviewer="mark", note="looks good")
+            self.assertTrue(o_res["ok"])
+
             audit_lines = [json.loads(ln) for ln in (Path(td) / "state" / "audit.jsonl").read_text().splitlines() if ln.strip()]
             self.assertTrue(any(e.get("event") == "confirm_approval" and e.get("confirmation_mode") == "cockpit_delegated" for e in audit_lines))
-            self.assertTrue(any(e.get("event") == "resume_paused_sprint" and e.get("confirmation_mode") == "cockpit_delegated" for e in audit_lines))
+            self.assertTrue(any(e.get("event") == "resume_paused_sprint" and e.get("loop_trigger_warning") == "transient_systemd_err" for e in audit_lines))
 
 
 if __name__ == "__main__":
