@@ -1,0 +1,16 @@
+[program]
+name = "sov-control"
+language = "python"
+
+[limits]
+max_file_lines = 500
+max_src_lines = 2200
+max_test_lines = 1500
+
+[testing]
+test_network = false
+
+[commands]
+setup = ["python3", "-m", "venv", ".venv"]
+test = ["python3", "-W", "error", "-m", "unittest", "discover", "-s", "tests", "-v"]
+lint = ["ruff", "check", "sov_control", "tests"]
