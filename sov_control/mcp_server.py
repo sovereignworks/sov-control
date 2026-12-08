@@ -279,7 +279,7 @@ def make_control_server(
     return ThreadingHTTPServer((host, port), ControlHandler)
 
 
-def _render_gallery_index(control: ControlPlane, gallery: BundleGallery) -> str:
+def _render_gallery_index(control: ControlPlane, gallery: BundleGallery, *, has_workflows: bool = False) -> str:
     prog_cards = []
     for p in control.list_programs():
         try:
@@ -302,6 +302,18 @@ def _render_gallery_index(control: ControlPlane, gallery: BundleGallery) -> str:
         f'<tr><td><a href="{html.escape(b["url"])}">{html.escape(b["name"])}</a></td><td>{b["size_bytes"] // 1024} KB</td></tr>'
         for b in gallery.list_bundles()
     )
+    wf_banner = (
+        f'<div class="card"><div style="display:flex;justify-content:space-between;align-items:center;gap:12px">'
+        f'<div><strong>Durable Workflows (DBOS · PG17)</strong><div class="muted">Inspect live &amp; historical checkpointed runs across <code>wf_control</code>, <code>wf_qa</code>, and <code>wf_council</code>.</div></div>'
+        f'<a class="btn" href="{html.escape(gallery.gallery_base_url.rstrip("/"))}/workflows">Open Workflows Inspector &rarr;</a></div></div>'
+        if has_workflows
+        else ""
+    )
+    approval_note = (
+        "Approvals can be confirmed via cockpit chat delegation (<code>--allow-cockpit-confirm</code>) or localhost <code>sudo sov-control-approve</code>."
+        if control.allow_cockpit_confirm
+        else "Human approvals are confirmed exclusively over localhost via <code>sudo sov-control-approve</code>."
+    )
     return (
         "<!doctype html><html><head><meta charset='utf-8'><title>SovWorks HTML5 Gallery</title>"
         "<style>body{font-family:Inter,system-ui,sans-serif;background:#0f1117;color:#e8ecf5;margin:0;padding:28px}"
@@ -311,7 +323,8 @@ def _render_gallery_index(control: ControlPlane, gallery: BundleGallery) -> str:
         ".btn.warn{background:#523b12;color:#fbbf24;border:1px solid #fbbf24}.muted{color:#98a2b8;font-size:13px}"
         "table{width:100%;border-collapse:collapse;background:#171b24;border:1px solid #2c3447;border-radius:10px}td,th{padding:10px 12px;border-bottom:1px solid #2c3447;text-align:left}a{color:#7aa2ff}</style></head>"
         f"<body><div class='wrap'><h1>SovWorks Control Plane — Read-Only HTML5 Gallery</h1>"
-        f"<p class='muted'>Strictly read-only gallery for Pre-Sprint Explainers, After-Action Reports, and pinned Approval Summaries. Human approvals are confirmed exclusively over localhost via <code>sudo sov-control-approve</code>.</p>"
+        f"<p class='muted'>Strictly read-only gallery for Pre-Sprint Explainers, After-Action Reports, Durable Workflows, and pinned Approval Summaries. {approval_note}</p>"
+        f"{wf_banner}"
         f"<h2>Enrolled Programs</h2>{''.join(prog_cards) or '<p class=muted>No programs registered yet.</p>'}"
         f"<h2>All HTML5 Bundles</h2><table><tr><th>Bundle</th><th>Size</th></tr>{bundle_rows}</table></div></body></html>"
     )
@@ -360,6 +373,7 @@ def make_gallery_server(
     *,
     control: ControlPlane,
     gallery: BundleGallery,
+    workflow_inspector: Any = None,
 ) -> ThreadingHTTPServer:
     """Strictly read-only HTTP Gallery (GET/HEAD only; bundles sandboxed in opaque CSP origin)."""
     class GalleryHandler(BaseHTTPRequestHandler):
@@ -387,18 +401,41 @@ def make_gallery_server(
             ui_csp = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
             bundle_csp = "sandbox allow-scripts; frame-ancestors 'none'"
             try:
-                if self.path in ("/", "/index.html"):
-                    self._send_html(200, _render_gallery_index(control, gallery), csp=ui_csp, head_only=head_only)
+                parsed = urllib.parse.urlsplit(self.path)
+                path = parsed.path
+                if path in ("/", "/index.html"):
+                    self._send_html(200, _render_gallery_index(control, gallery, has_workflows=workflow_inspector is not None), csp=ui_csp, head_only=head_only)
                     return
-                if self.path.startswith("/bundles/"):
-                    name = urllib.parse.unquote(self.path[len("/bundles/"):])
+                if path == "/workflows" and workflow_inspector is not None:
+                    qs = urllib.parse.parse_qs(parsed.query)
+                    schema_filter = str((qs.get("schema") or [""])[0]).strip()
+                    try:
+                        body = workflow_inspector.render_index_html(schema_filter=schema_filter, gallery_base_url=gallery.gallery_base_url)
+                        self._send_html(200, body, csp=ui_csp, head_only=head_only)
+                    except ValueError:
+                        self._send_html(400, "<h1>Invalid workflow schema filter</h1>", csp=ui_csp, head_only=head_only)
+                    return
+                if path.startswith("/workflows/") and workflow_inspector is not None:
+                    parts = [urllib.parse.unquote(p) for p in path[len("/workflows/"):].split("/") if p]
+                    if len(parts) == 2:
+                        try:
+                            detail_html = workflow_inspector.render_detail_html(parts[0], parts[1], gallery_base_url=gallery.gallery_base_url)
+                        except ValueError:
+                            detail_html = None
+                        if detail_html is not None:
+                            self._send_html(200, detail_html, csp=ui_csp, head_only=head_only)
+                            return
+                    self._send_html(404, "<h1>Workflow not found</h1>", csp=ui_csp, head_only=head_only)
+                    return
+                if path.startswith("/bundles/"):
+                    name = urllib.parse.unquote(path[len("/bundles/"):])
                     try:
                         self._send_html(200, gallery.read_bytes(name), csp=bundle_csp, head_only=head_only)
                     except (FileNotFoundError, RailViolation):
                         self._send_html(404, "<h1>Bundle not found</h1>", csp=ui_csp, head_only=head_only)
                     return
-                if self.path.startswith("/confirm/"):
-                    aid = urllib.parse.unquote(self.path[len("/confirm/"):])
+                if path.startswith("/confirm/"):
+                    aid = urllib.parse.unquote(path[len("/confirm/"):])
                     try:
                         rec = control.get_approval(aid)
                         self._send_html(200, _render_approval_inspection_page(rec), csp=ui_csp, head_only=head_only)

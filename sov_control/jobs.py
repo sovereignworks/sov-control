@@ -64,12 +64,14 @@ class JobManager:
         agent_token_file: str = "/etc/sovworks/agent_token_author",
         agile_token_file: str = "/etc/sovworks/agile_token_author",
         stage_runner: StageRunner | None = None,
+        workflow_backend: Any = None,
     ) -> None:
         self.jobs_dir = state_dir.resolve() / "jobs"
         self.control = control
         self.agent_token_file = agent_token_file
         self.agile_token_file = agile_token_file
         self.stage_runner = stage_runner or _default_plan_runner
+        self.workflow_backend = workflow_backend
         self._lock = threading.Lock()
         self._active_by_program: dict[str, str] = {}
         self._reconcile_stale_jobs()
@@ -93,6 +95,10 @@ class JobManager:
         return self.jobs_dir / f"{validate_identifier(job_id, 'job_id')}.json"
 
     def get_job(self, job_id: str) -> dict[str, Any]:
+        if self.workflow_backend is not None:
+            wf_job = self.workflow_backend.get_job(job_id)
+            if wf_job is not None:
+                return wf_job
         p = self._job_path(job_id)
         if not p.is_file():
             raise RailViolation("job_not_found", f"Job {job_id} not found.")
@@ -148,6 +154,10 @@ class JobManager:
         seq = tuple(stages) if stages is not None else ("backlog", "breakdown", "audit")
         if seq not in VALID_CHUNGUS_SEQUENCES:
             raise RailViolation("invalid_chungus_stages", f"stages must be one of {[list(s) for s in VALID_CHUNGUS_SEQUENCES]} (always ending with audit).")
+        if self.workflow_backend is not None:
+            job_id = str(self.workflow_backend.enqueue_chungus(program=code, repo_slug=str(prog["repo_slug"]), stages=list(seq)))
+            append_audit_jsonl(self.control.audit_path, {"event": "start_chungus", "program": code, "job_id": job_id, "stages": list(seq), "backend": "dbos"})
+            return {"ok": True, "job_id": job_id, "program": code, "kind": "chungus", "status": "running", "stages": list(seq), "backend": "dbos"}
         rec = self._reserve_slot(code, "chungus", {"stages": list(seq)})
         job_id = str(rec["job_id"])
 
@@ -188,6 +198,19 @@ class JobManager:
         code = validate_program_code(program)
         prog = self.control.assert_ready_for_sprint_review(program=code, human_feedback=human_feedback)
         sid = str(prog.get("current_sprint_id") or "")
+        if self.workflow_backend is not None:
+            job_id = str(
+                self.workflow_backend.enqueue_sprint_review(
+                    program=code,
+                    repo_slug=str(prog["repo_slug"]),
+                    sprint_id=sid,
+                    oracle_contract_path=str(prog.get("oracle_contract_path") or ""),
+                    human_feedback=human_feedback,
+                    reeval_specs=bool(reeval_specs),
+                )
+            )
+            append_audit_jsonl(self.control.audit_path, {"event": "start_sprint_review", "program": code, "job_id": job_id, "sprint_id": sid, "backend": "dbos"})
+            return {"ok": True, "job_id": job_id, "program": code, "kind": "sprint_review", "status": "running", "sprint_id": sid, "backend": "dbos"}
         rec = self._reserve_slot(code, "sprint_review", {"sprint_id": sid, "reeval_specs": bool(reeval_specs)})
         job_id = str(rec["job_id"])
 

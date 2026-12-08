@@ -18,6 +18,10 @@ path = "sov_control.state_machine"
 depends_on = ["sov_control.models", "sov_control.clients", "sov_control.hooks"]
 
 [[modules]]
+path = "sov_control.workflow_backend"
+depends_on = ["sov_control.models", "sov_control.state_machine"]
+
+[[modules]]
 path = "sov_control.jobs"
 depends_on = ["sov_control.models", "sov_control.state_machine"]
 
@@ -27,4 +31,4 @@ depends_on = ["sov_control.models", "sov_control.clients", "sov_control.state_ma
 
 [[modules]]
 path = "sov_control.cli"
-depends_on = ["sov_control.models", "sov_control.clients", "sov_control.hooks", "sov_control.state_machine", "sov_control.jobs", "sov_control.mcp_server"]
+depends_on = ["sov_control.models", "sov_control.clients", "sov_control.hooks", "sov_control.state_machine", "sov_control.workflow_backend", "sov_control.jobs", "sov_control.mcp_server"]
