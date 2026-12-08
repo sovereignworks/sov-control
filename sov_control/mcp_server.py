@@ -35,15 +35,25 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     {"name": "generate_pre_sprint_preview", "description": "Generate Living Oracle v1 + Pre-Sprint HTML5 Explainer for a planned sprint (valid in PRE_SPRINT_REVIEW or BACKLOG_REEVAL_DONE).", "inputSchema": {"type": "object", "required": ["program", "sprint_id", "seed"], "properties": {"program": {"type": "string"}, "sprint_id": {"type": "string"}, "seed": {"type": "object"}}}},
     {"name": "request_sprint_approval", "description": "Validate all sprint-start rails and create a human-only confirmation request pinning HTML/contract/story digests.", "inputSchema": {"type": "object", "required": ["program", "sprint_id"], "properties": {"program": {"type": "string"}, "sprint_id": {"type": "string"}, "summary": {"type": "string"}}}},
     {"name": "get_sprint_status", "description": "Get live story status counts, pending Oracle sign-offs, and HTML5 URLs for the current sprint.", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}}}},
+    {"name": "resume_paused_sprint", "description": "Resume a paused sprint in SPRINT_RUNNING after fixing an infra/deploy issue and re-trigger the sprint loop (human scope, or cockpit when --allow-cockpit-confirm is enabled).", "inputSchema": {"type": "object", "required": ["program", "reason"], "properties": {"program": {"type": "string"}, "reason": {"type": "string"}}}},
     {"name": "request_oracle_resolution", "description": "Create a human-only confirmation request to approve or reject a NEEDS SIGN-OFF Living Oracle amendment.", "inputSchema": {"type": "object", "required": ["program", "amendment_id", "proposed_decision", "rationale"], "properties": {"program": {"type": "string"}, "amendment_id": {"type": "string"}, "proposed_decision": {"type": "string", "enum": ["approve", "reject"]}, "rationale": {"type": "string"}}}},
     {"name": "build_after_action", "description": "Run live 0-token Living Oracle evaluate + render After-Action HTML5 Report URL (transitions to AFTER_ACTION_REVIEW when all stories verified).", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}, "evidence_json_path": {"type": "string"}, "finalize": {"type": "boolean"}}}},
     {"name": "submit_sprint_review", "description": "Launch async Stage 8 spec & backlog re-evaluation (blocked unless After-Action exists and 0 NEEDS SIGN-OFF Oracle amendments remain).", "inputSchema": {"type": "object", "required": ["program", "human_feedback"], "properties": {"program": {"type": "string"}, "human_feedback": {"type": "string"}, "reeval_specs": {"type": "boolean"}}}},
-    {"name": "confirm_approval", "description": "HUMAN-ONLY: confirm or reject a pending sprint_start or oracle_resolution approval_id.", "inputSchema": {"type": "object", "required": ["approval_id", "decision", "reviewer", "note"], "properties": {"approval_id": {"type": "string"}, "decision": {"type": "string", "enum": ["approve", "reject"]}, "reviewer": {"type": "string"}, "note": {"type": "string"}}}},
+    {"name": "confirm_approval", "description": "Confirm or reject a pending sprint_start or oracle_resolution approval_id with the user's verbatim approval note (human scope, or cockpit when --allow-cockpit-confirm is enabled).", "inputSchema": {"type": "object", "required": ["approval_id", "decision", "reviewer", "note"], "properties": {"approval_id": {"type": "string"}, "decision": {"type": "string", "enum": ["approve", "reject"]}, "reviewer": {"type": "string"}, "note": {"type": "string"}}}},
 ]
 
-HUMAN_ONLY_TOOLS = frozenset({"confirm_approval", "sync_program_state"})
+COCKPIT_CONFIRM_TOOLS = frozenset({"confirm_approval", "resume_paused_sprint"})
+HUMAN_ONLY_TOOLS = frozenset({"confirm_approval", "resume_paused_sprint", "sync_program_state"})
 COCKPIT_TOOLS = frozenset(t["name"] for t in TOOL_CATALOG if t["name"] not in HUMAN_ONLY_TOOLS)
 HUMAN_TOOLS = frozenset(t["name"] for t in TOOL_CATALOG)
+
+
+def _allowed_tools_for(scope: str, control: ControlPlane) -> frozenset[str]:
+    if scope == "human":
+        return HUMAN_TOOLS
+    if control.allow_cockpit_confirm and scope == "cockpit":
+        return COCKPIT_TOOLS | COCKPIT_CONFIRM_TOOLS
+    return COCKPIT_TOOLS
 
 
 def _jrpc_err(ident: Any, code: int, message: str) -> dict[str, Any]:
@@ -93,7 +103,7 @@ def dispatch_tool(
     name: str,
     args: dict[str, Any],
 ) -> dict[str, Any]:
-    allowed = HUMAN_TOOLS if scope == "human" else COCKPIT_TOOLS
+    allowed = _allowed_tools_for(scope, control)
     if name not in allowed:
         raise AuthError(f"tool_forbidden_for_scope:{name}:{scope}")
     if name == "list_programs":
@@ -131,6 +141,8 @@ def dispatch_tool(
         return control.request_sprint_approval(program=str(args.get("program") or ""), sprint_id=str(args.get("sprint_id") or ""), summary=str(args.get("summary") or ""))
     if name == "get_sprint_status":
         return control.get_sprint_status(str(args.get("program") or ""))
+    if name == "resume_paused_sprint":
+        return control.resume_paused_sprint(scope=scope, principal=principal, program=str(args.get("program") or ""), reason=str(args.get("reason") or ""))
     if name == "request_oracle_resolution":
         return control.request_oracle_resolution(program=str(args.get("program") or ""), amendment_id=str(args.get("amendment_id") or ""), proposed_decision=str(args.get("proposed_decision") or ""), rationale=str(args.get("rationale") or ""))
     if name == "build_after_action":
@@ -170,7 +182,7 @@ def handle_mcp_payload(
     if method == "ping":
         return 200, {"jsonrpc": "2.0", "id": ident, "result": {}}
     if method == "tools/list":
-        allowed = HUMAN_TOOLS if scope == "human" else COCKPIT_TOOLS
+        allowed = _allowed_tools_for(scope, control)
         return 200, {"jsonrpc": "2.0", "id": ident, "result": {"tools": [t for t in TOOL_CATALOG if t["name"] in allowed]}}
     if method == "resources/list":
         return 200, {"jsonrpc": "2.0", "id": ident, "result": {"resources": [{"uri": "sovworks://skills/sovworks-cockpit.md", "name": "sovworks-cockpit", "mimeType": "text/markdown"}]}}

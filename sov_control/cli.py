@@ -56,6 +56,7 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--agile-human-token-file", default="/etc/sovworks/agile_token_mark")
     p_srv.add_argument("--agent-token-file", default="/etc/sovworks/agent_token_author")
     p_srv.add_argument("--tokens-file", default="/etc/sovworks/control_tokens.json")
+    p_srv.add_argument("--allow-cockpit-confirm", action="store_true", help="Allow cockpit-scoped MCP clients to submit chat-delegated confirm_approval and resume_paused_sprint calls (SHA-256 pinning and audit logs remain enforced).")
 
     p_mcp = sub.add_parser("mcp", help="Stdio JSON-RPC 2.0 MCP bridge to sov-control")
     p_mcp.add_argument("--url", default="http://127.0.0.1:18785")
@@ -87,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
     control = ControlPlane(
         state_dir=Path(args.state_dir), agile=agile, agile_human=agile_human,
         contracts=contracts, gallery=gallery, sprint_start_hook=trigger_systemd_loop,
+        allow_cockpit_confirm=bool(args.allow_cockpit_confirm),
     )
     jobs = JobManager(
         state_dir=Path(args.state_dir), control=control,
