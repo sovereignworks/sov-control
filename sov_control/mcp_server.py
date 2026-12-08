@@ -358,45 +358,53 @@ def make_gallery_server(
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             del format, args
 
-        def _send_html(self, status: int, body: bytes | str, *, csp: str) -> None:
+        def _send_html(self, status: int, body: bytes | str, *, csp: str, head_only: bool = False, extra_headers: dict[str, str] | None = None) -> None:
             raw = body.encode("utf-8") if isinstance(body, str) else body
             self.send_response(status)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Content-Security-Policy", csp)
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
-            if raw:
+            if raw and not head_only:
                 self.wfile.write(raw)
 
-        def do_GET(self) -> None:
+        def _handle_read(self, *, head_only: bool) -> None:
             ui_csp = "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'"
             bundle_csp = "sandbox allow-scripts; frame-ancestors 'none'"
             try:
                 if self.path in ("/", "/index.html"):
-                    self._send_html(200, _render_gallery_index(control, gallery), csp=ui_csp)
+                    self._send_html(200, _render_gallery_index(control, gallery), csp=ui_csp, head_only=head_only)
                     return
                 if self.path.startswith("/bundles/"):
                     name = urllib.parse.unquote(self.path[len("/bundles/"):])
                     try:
-                        self._send_html(200, gallery.read_bytes(name), csp=bundle_csp)
+                        self._send_html(200, gallery.read_bytes(name), csp=bundle_csp, head_only=head_only)
                     except (FileNotFoundError, RailViolation):
-                        self._send_html(404, "<h1>Bundle not found</h1>", csp=ui_csp)
+                        self._send_html(404, "<h1>Bundle not found</h1>", csp=ui_csp, head_only=head_only)
                     return
                 if self.path.startswith("/confirm/"):
                     aid = urllib.parse.unquote(self.path[len("/confirm/"):])
                     try:
                         rec = control.get_approval(aid)
-                        self._send_html(200, _render_approval_inspection_page(rec), csp=ui_csp)
+                        self._send_html(200, _render_approval_inspection_page(rec), csp=ui_csp, head_only=head_only)
                     except RailViolation:
-                        self._send_html(404, "<h1>Approval request not found</h1>", csp=ui_csp)
+                        self._send_html(404, "<h1>Approval request not found</h1>", csp=ui_csp, head_only=head_only)
                     return
-                self._send_html(404, "<h1>Not found</h1>", csp=ui_csp)
+                self._send_html(404, "<h1>Not found</h1>", csp=ui_csp, head_only=head_only)
             except Exception:  # noqa: BLE001
-                self._send_html(500, "<h1>Internal error</h1>", csp=ui_csp)
+                self._send_html(500, "<h1>Internal error</h1>", csp=ui_csp, head_only=head_only)
+
+        def do_GET(self) -> None:
+            self._handle_read(head_only=False)
+
+        def do_HEAD(self) -> None:
+            self._handle_read(head_only=True)
 
         def do_POST(self) -> None:
-            self._send_html(405, "<h1>Read-only gallery: confirm over localhost via sov-control-approve</h1>", csp="default-src 'none'")
+            self._send_html(405, "<h1>Read-only gallery: confirm over localhost via sov-control-approve</h1>", csp="default-src 'none'", extra_headers={"Allow": "GET, HEAD"})
 
     return ThreadingHTTPServer((host, port), GalleryHandler)
 

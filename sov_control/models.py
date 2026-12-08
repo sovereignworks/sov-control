@@ -41,7 +41,7 @@ VALID_CHUNGUS_SEQUENCES: tuple[tuple[str, ...], ...] = (
 
 _PROG_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,23}$")
 _BUNDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,140}\.html$")
-_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,79}$")
+_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _LOOP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 
@@ -88,7 +88,7 @@ def canonical_sha256(obj: Any) -> str:
 
 def validate_program_code(code: str) -> str:
     cleaned = str(code or "").strip().upper()
-    if not _PROG_RE.match(cleaned):
+    if not _PROG_RE.match(cleaned) or "__" in cleaned:
         raise RailViolation("invalid_program_code", f"Invalid program code: {code!r}")
     return cleaned
 
@@ -231,14 +231,14 @@ def resolve_oracle_amendment_in_file(
             raise RailViolation("amendment_changed_since_request", f"Amendment {amendment_id} changed since approval was requested.")
 
         act = str(target.get("action") or "").lower()
-        if act not in ("amend", "deprecate"):
-            raise RailViolation("unsupported_amendment_action", f"Cannot resolve unsupported action {act!r}.")
         oid = str(target.get("oracle_id") or "")
         oracles: list[dict[str, Any]] = contract["oracles"]
         live_oracle = next((o for o in oracles if isinstance(o, dict) and o.get("id") == oid), None)
 
         reviewed_at = now_utc()
         if dec == "approve":
+            if act not in ("amend", "deprecate"):
+                raise RailViolation("unsupported_amendment_action", f"Cannot approve unsupported action {act!r}; reject it instead.")
             if live_oracle is None:
                 raise RailViolation("oracle_not_found", f"Target oracle {oid} missing from contract")
             raw_after = target.get("after")

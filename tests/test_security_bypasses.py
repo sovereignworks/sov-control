@@ -1,6 +1,7 @@
 """Adversarial rail-bypass, tamper-detection, SSRF/path-confinement, DoS, and job-slot tests."""
 from __future__ import annotations
 
+import json
 import os
 import socket
 import tempfile
@@ -10,7 +11,14 @@ from pathlib import Path
 from test_rails_and_mcp import build_test_env, http_req, mcp_call
 
 from sov_control.jobs import JobManager
-from sov_control.models import PHASE_PRE_SPRINT, PHASE_RUNNING, AuthError, RailViolation, atomic_write_json
+from sov_control.models import (
+    PHASE_PRE_SPRINT,
+    PHASE_RUNNING,
+    RailViolation,
+    atomic_write_json,
+    validate_uat_url,
+)
+from sov_control.state_machine import DEFAULT_ALLOWED_UAT_HOSTS
 
 
 class TestSecurityAndAdversarialRails(unittest.TestCase):
@@ -151,7 +159,43 @@ class TestSecurityAndAdversarialRails(unittest.TestCase):
                 sock.sendall("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer café-bad\r\nContent-Length: 2\r\n\r\n{}".encode("latin-1"))
                 resp2 = sock.recv(512).decode("utf-8", errors="replace")
             self.assertIn("401", resp2.splitlines()[0])
-            self.assertIsNotNone(AuthError)
+
+            # B1 regression: 0-byte HTML bundle returns exists_regular=False & 404 (no double os.close EBADF!)
+            (bdir / "empty.html").write_bytes(b"")
+            self.assertFalse(control.gallery.exists_regular("empty.html"))
+            st_emp, _, _ = http_req("GET", f"{gal_url}/bundles/empty.html")
+            self.assertEqual(st_emp, 404)
+            st_idx, _, _ = http_req("GET", f"{gal_url}/")
+            self.assertEqual(st_idx, 200)
+
+            # C3 amendment digest tamper + unsupported action (approve blocked, reject succeeds)
+            cdata = json.loads(cpath.read_text(encoding="utf-8"))
+            cdata["amendments"] = [
+                {"amendment_id": "AMD-001", "oracle_id": "O1", "action": "amend", "direction": "relaxed", "status": "pending_human_review", "needs_human_review": True, "before": {"detail": "a"}, "after": {"detail": "b"}, "reason": "r", "evidence": "e"},
+                {"amendment_id": "AMD-002", "oracle_id": "O1", "action": "bogus", "direction": "relaxed", "status": "pending_human_review", "needs_human_review": True, "before": {}, "after": {}, "reason": "r", "evidence": "e"},
+            ]
+            atomic_write_json(cpath, cdata)
+            r_o1 = control.request_oracle_resolution(program="HOOKTEST", amendment_id="AMD-001", proposed_decision="approve", rationale="check")
+            cdata["amendments"][0]["after"] = {"detail": "TAMPERED"}
+            atomic_write_json(cpath, cdata)
+            with self.assertRaises(RailViolation) as ctx_at:
+                control.confirm_approval(scope="human", principal="mark", approval_id=r_o1["approval_id"], decision="approve", reviewer="mark", note="ok")
+            self.assertEqual(ctx_at.exception.code, "amendment_changed_since_request")
+
+            r_o2 = control.request_oracle_resolution(program="HOOKTEST", amendment_id="AMD-002", proposed_decision="reject", rationale="bogus action")
+            with self.assertRaises(RailViolation) as ctx_unsup:
+                control.confirm_approval(scope="human", principal="mark", approval_id=r_o2["approval_id"], decision="approve", reviewer="mark", note="try")
+            self.assertEqual(ctx_unsup.exception.code, "unsupported_amendment_action")
+            rej_res = control.confirm_approval(scope="human", principal="mark", approval_id=r_o2["approval_id"], decision="reject", reviewer="mark", note="reject bogus")
+            self.assertTrue(rej_res["ok"])
+
+            # Default production UAT host allowlist blocks localhost/127.0.0.1 and __ program codes
+            with self.assertRaises(RailViolation) as ctx_lh:
+                validate_uat_url("http://127.0.0.1:18780", DEFAULT_ALLOWED_UAT_HOSTS)
+            self.assertEqual(ctx_lh.exception.code, "uat_host_not_allowed")
+            with self.assertRaises(RailViolation) as ctx_du:
+                control.register_program(program="A__B", repo_slug="demo")
+            self.assertEqual(ctx_du.exception.code, "invalid_program_code")
 
 
 if __name__ == "__main__":

@@ -20,7 +20,6 @@ from sov_control.models import (
     PHASE_PRE_SPRINT,
     PHASE_REEVAL_DONE,
     PHASE_RUNNING,
-    PHASE_VISION,
     atomic_write_json,
 )
 from sov_control.state_machine import ControlPlane
@@ -128,6 +127,7 @@ def build_test_env(test_case: unittest.TestCase, td: str, *, fail_start_hook: bo
     gallery = BundleGallery(bundles_dir, "http://127.0.0.1:0")
     control = ControlPlane(
         state_dir=state_dir, agile=agile, agile_human=agile, contracts=contracts, gallery=gallery,  # type: ignore[arg-type]
+        allowed_uat_hosts=("sov-apps", "127.0.0.1"),
         init_oracle_hook=init_hook, after_action_hook=aa_hook, sprint_start_hook=start_hook,
     )
     jobs = JobManager(state_dir=state_dir, control=control, stage_runner=stage_runner)
@@ -268,7 +268,6 @@ class TestSovControlLifecycle(unittest.TestCase):
             self.assertEqual(st2["phase"], PHASE_PRE_SPRINT)
             self.assertIn("demo__sprint-002-pre.html", st2["bundle_urls"]["pre_sprint"])
             self.assertEqual(control.get_program_state("DEMO")["phase"], PHASE_PRE_SPRINT)
-            self.assertEqual(PHASE_VISION, "VISION_NEGOTIATION")
 
 
 if __name__ == "__main__":

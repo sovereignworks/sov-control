@@ -119,11 +119,15 @@ class ContractInspector:
         evals = data.get("evaluations") if isinstance(data.get("evaluations"), list) else []
         amds = data.get("amendments") if isinstance(data.get("amendments"), list) else []
         latest_eval = evals[-1] if evals and isinstance(evals[-1], dict) else None
+        try:
+            ver = int(data.get("version") or 1)
+        except (TypeError, ValueError) as exc:
+            raise RailViolation("invalid_contract", f"Non-numeric version in {cpath.name}") from exc
         return {
             "exists": True, "path": str(cpath), "sha256": hashlib.sha256(raw_bytes).hexdigest(),
-            "version": int(data.get("version") or 1), "program": str(data.get("program") or ""),
+            "version": ver, "program": str(data.get("program") or ""),
             "sprint_id": str(data.get("sprint_id") or ""), "active_oracles": len(active),
-            "has_history": bool(evals or amds or int(data.get("version") or 1) > 1),
+            "has_history": bool(evals or amds or ver > 1),
             "pending_amendments": [
                 {
                     "amendment_id": str(a.get("amendment_id") or ""), "oracle_id": str(a.get("oracle_id") or ""),
@@ -157,7 +161,6 @@ class BundleGallery:
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > _MAX_BUNDLE_BYTES:
-                os.close(fd)
                 raise FileNotFoundError(safe)
             return fd, st
         except BaseException:
