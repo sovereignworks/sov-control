@@ -27,7 +27,7 @@ PHASE_ALLOWED_ACTIONS: dict[str, tuple[str, ...]] = {
     PHASE_VISION: ("lock_vision",),
     PHASE_CHUNGUS: ("run_chungus",),
     PHASE_PRE_SPRINT: ("generate_pre_sprint_preview", "request_sprint_approval"),
-    PHASE_RUNNING: ("get_sprint_status", "request_oracle_resolution", "build_after_action"),
+    PHASE_RUNNING: ("get_sprint_status", "resume_paused_sprint", "request_oracle_resolution", "build_after_action"),
     PHASE_AFTER_ACTION: ("request_oracle_resolution", "build_after_action", "submit_sprint_review"),
     PHASE_REEVAL_DONE: ("generate_pre_sprint_preview",),
 }

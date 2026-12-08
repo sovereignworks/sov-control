@@ -50,7 +50,7 @@ class ControlPlane:
         self, *, state_dir: Path, agile: AgileRPCClient, contracts: ContractInspector, gallery: BundleGallery,
         agile_human: AgileRPCClient | None = None, allowed_uat_hosts: tuple[str, ...] = DEFAULT_ALLOWED_UAT_HOSTS,
         init_oracle_hook: InitOracleHook | None = None, after_action_hook: AfterActionHook | None = None,
-        sprint_start_hook: SprintStartHook | None = None,
+        sprint_start_hook: SprintStartHook | None = None, allow_cockpit_confirm: bool = False,
     ) -> None:
         self.state_dir = state_dir.resolve()
         self.programs_dir = self.state_dir / "programs"
@@ -64,6 +64,10 @@ class ControlPlane:
         self.init_oracle_hook = init_oracle_hook or default_init_oracle
         self.after_action_hook = after_action_hook or default_after_action
         self.sprint_start_hook = sprint_start_hook
+        self.allow_cockpit_confirm = bool(allow_cockpit_confirm)
+
+    def _can_confirm(self, scope: str) -> bool:
+        return scope == "human" or (self.allow_cockpit_confirm and scope == "cockpit")
 
     def _prog_path(self, code: str) -> Path:
         return self.programs_dir / f"{validate_program_code(code)}.json"
@@ -366,14 +370,16 @@ class ControlPlane:
         }
 
     def confirm_approval(self, *, scope: str, principal: str, approval_id: str, decision: str, reviewer: str, note: str) -> dict[str, Any]:
-        """HUMAN-ONLY confirmation endpoint. Re-verifies every pinned digest before executing."""
-        if scope != "human":
-            raise AuthError("human_scope_required: cockpit tokens cannot confirm approvals")
+        """Confirm or reject a pending approval after re-verifying every pinned SHA-256 digest."""
+        if not self._can_confirm(scope):
+            raise AuthError("human_scope_required: cockpit tokens cannot confirm approvals (enable --allow-cockpit-confirm for solo-operator chat mode)")
+        mode = "human_direct" if scope == "human" else "cockpit_delegated"
         dec = decision.strip().lower()
         if dec not in ("approve", "reject"):
             raise RailViolation("invalid_decision", "Decision must be 'approve' or 'reject'.")
         if not reviewer.strip() or not note.strip():
             raise RailViolation("missing_reviewer_or_note", "Reviewer name and note are required.")
+        effective_note = note.strip() if scope == "human" else f"[cockpit_delegated:{principal}] {note.strip()}"
 
         ap = self.approvals.path_for(approval_id)
         with file_lock(ap):
@@ -391,7 +397,7 @@ class ControlPlane:
                     rec["status"] = "rejected"
                     result: dict[str, Any] = {"ok": True, "approval_id": approval_id, "kind": kind, "decision": "reject", "program": code}
                 else:
-                    result = self._execute_sprint_start(rec, reviewer=reviewer.strip(), note=note.strip())
+                    result = self._execute_sprint_start(rec, reviewer=reviewer.strip(), note=effective_note)
                     rec["status"] = "approved"
             elif kind == "oracle_resolution":
                 prog = self._require_program(code)
@@ -403,15 +409,15 @@ class ControlPlane:
                     raise RailViolation("oracle_contract_changed", "Program contract path changed since approval request.")
                 result = resolve_oracle_amendment_in_file(
                     cpath, amendment_id=str(rec["amendment_id"]), expected_digest=str(rec["amendment_sha256"]),
-                    decision=dec, reviewer=reviewer.strip(), note=note.strip(),
+                    decision=dec, reviewer=reviewer.strip(), note=effective_note,
                 )
                 rec["status"] = "approved" if dec == "approve" else "rejected"
             else:
                 raise RailViolation("unknown_approval_kind", f"Unknown approval kind: {kind}")
 
-            rec.update({"resolved_at": now_utc(), "resolved_by": reviewer.strip(), "authenticated_principal": principal, "resolution_decision": dec, "resolution_note": note.strip()[:500]})
+            rec.update({"resolved_at": now_utc(), "resolved_by": reviewer.strip(), "authenticated_principal": principal, "confirmation_mode": mode, "resolution_decision": dec, "resolution_note": effective_note[:500]})
             atomic_write_json(ap, rec, mode=0o600)
-        append_audit_jsonl(self.audit_path, {"event": "confirm_approval", "approval_id": approval_id, "kind": kind, "decision": dec, "reviewer": reviewer.strip(), "authenticated_principal": principal, "program": code})
+        append_audit_jsonl(self.audit_path, {"event": "confirm_approval", "approval_id": approval_id, "kind": kind, "decision": dec, "reviewer": reviewer.strip(), "authenticated_principal": principal, "confirmation_mode": mode, "program": code})
         return result
 
     def _execute_sprint_start(self, rec: dict[str, Any], *, reviewer: str, note: str) -> dict[str, Any]:
@@ -446,6 +452,52 @@ class ControlPlane:
             except Exception as exc:  # noqa: BLE001
                 loop_warning = str(exc)[:300]
         return {"ok": True, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING, "approved_by": reviewer, "loop_trigger_warning": loop_warning}
+
+    def resume_paused_sprint(self, *, scope: str, principal: str, program: str, reason: str) -> dict[str, Any]:
+        """Resume a paused active sprint in SPRINT_RUNNING (or retry a failed loop trigger) after verifying contract state."""
+        if not self._can_confirm(scope):
+            raise AuthError("human_scope_required: cockpit tokens cannot resume paused sprints (enable --allow-cockpit-confirm for solo-operator chat mode)")
+        mode = "human_direct" if scope == "human" else "cockpit_delegated"
+        code = validate_program_code(program)
+        clean_reason = reason.strip()[:260]
+        if not clean_reason:
+            raise RailViolation("missing_reason", "Provide a non-empty reason explaining what was fixed before resuming.")
+        delegated_reason = clean_reason if scope == "human" else f"[cockpit_delegated:{principal}] {clean_reason}"
+        p = self._prog_path(code)
+        with file_lock(p):
+            prog = self._require_program(code)
+            self._assert_phase(prog, (PHASE_RUNNING,), "resume_paused_sprint")
+            sid = str(prog.get("current_sprint_id") or "")
+            if not sid:
+                raise RailViolation("missing_current_sprint", "No active sprint recorded on program.")
+            csum = self.contracts.read_summary(str(prog.get("oracle_contract_path") or ""))
+            if not csum["exists"] or csum.get("program") != code or csum.get("sprint_id") != sid:
+                raise RailViolation("oracle_contract_mismatch", "Active Living Oracle contract is missing or does not match program/sprint.")
+            if csum["pending_amendments"]:
+                raise RailViolation("unresolved_oracle_amendments", "Resolve pending Living Oracle amendments before resuming the sprint.")
+            sprint = self._require_program_sprint(code, sid)
+            cur_status = str(sprint.get("status") or "")
+            retrying_trigger = cur_status == "active" and bool(prog.get("last_loop_trigger_warning"))
+            if cur_status != "paused" and not retrying_trigger:
+                raise RailViolation("invalid_sprint_status", f"Sprint {sid} is {cur_status!r}, expected 'paused'.")
+            if cur_status == "paused":
+                self.agile_human.rpc("resume_sprint", sprint_id=sid, reason=delegated_reason[:300])
+            loop_inst = str(prog.get("loop_instance") or code.lower())
+            cpath = Path(str(csum["path"]))
+
+        loop_warning = ""
+        if self.sprint_start_hook is not None:
+            try:
+                self.sprint_start_hook(loop_inst, sid, cpath)
+            except Exception as exc:  # noqa: BLE001
+                loop_warning = str(exc)[:300]
+        with file_lock(p):
+            prog2 = self._require_program(code)
+            prog2["last_loop_trigger_warning"] = loop_warning
+            prog2["updated_at"] = now_utc()
+            atomic_write_json(p, prog2)
+        append_audit_jsonl(self.audit_path, {"event": "resume_paused_sprint", "program": code, "sprint_id": sid, "reason": delegated_reason[:300], "authenticated_principal": principal, "confirmation_mode": mode, "retrying_trigger": retrying_trigger, "loop_trigger_warning": loop_warning})
+        return {"ok": True, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING, "resumed": True, "retrying_trigger": retrying_trigger, "loop_trigger_warning": loop_warning}
 
     def get_sprint_status(self, code: str) -> dict[str, Any]:
         prog_code = validate_program_code(code)
