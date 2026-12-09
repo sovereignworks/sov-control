@@ -1,7 +1,11 @@
 """Deterministic 7-phase SovWorks state-machine-on-rails with role-separated human trust gates."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import shutil
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -16,6 +20,7 @@ from .hooks import (
     default_init_oracle,
 )
 from .models import (
+    BLUEPRINT_ALLOWED_PHASES,
     PHASE_AFTER_ACTION,
     PHASE_ALLOWED_ACTIONS,
     PHASE_CHUNGUS,
@@ -31,6 +36,7 @@ from .models import (
     canonical_sha256,
     file_lock,
     now_utc,
+    require_positive_int,
     resolve_oracle_amendment_in_file,
     validate_bundle_name,
     validate_identifier,
@@ -152,14 +158,20 @@ class ControlPlane:
             }
         contract_info = self.contracts.read_summary(prog["oracle_contract_path"]) if prog.get("oracle_contract_path") else None
         bundle_urls = {"gallery_index": f"{self.gallery.gallery_base_url}/"}
+        if u := self._safe_bundle_url(str(prog.get("blueprint_html") or "")):
+            bundle_urls["blueprint"] = u
         if u := self._safe_bundle_url(str(prog.get("pre_sprint_html") or "")):
             bundle_urls["pre_sprint"] = u
         if u := self._safe_bundle_url(str(prog.get("after_action_html") or "")):
             bundle_urls["after_action"] = u
         phase = str(prog["phase"])
+        raw_bp_ver = prog.get("blueprint_version")
+        bp_ver = raw_bp_ver if (isinstance(raw_bp_ver, int) and not isinstance(raw_bp_ver, bool) and raw_bp_ver >= 1) else None
         return {
             "ok": True, "registered": True, "program": prog_code, "repo_slug": prog.get("repo_slug"),
             "uat_url": prog.get("uat_url"), "phase": phase, "current_sprint_id": prog.get("current_sprint_id"),
+            "blueprint_version": bp_ver,
+            "blueprint_sha256": prog.get("blueprint_sha256"),
             "allowed_next_actions": list(PHASE_ALLOWED_ACTIONS.get(phase, ())), "bundle_urls": bundle_urls,
             "oracle_contract": contract_info, "updated_at": prog.get("updated_at"),
             "pending_oracle_amendments": (contract_info or {}).get("pending_amendments", []),
@@ -568,4 +580,137 @@ class ControlPlane:
             prog["updated_at"] = now_utc()
             atomic_write_json(p, prog)
         append_audit_jsonl(self.audit_path, {"event": "complete_sprint_review", "program": code, "next_sprint_id": next_sprint_id})
+        return self.get_program_state(code)
+
+    def blueprint_paths(self, program: str, *, job_id: str | None = None) -> dict[str, Path]:
+        code = validate_program_code(program)
+        slug = code.lower()
+        blueprints_dir = (self.contracts.oracles_dir.parent / "blueprints").resolve()
+        out: dict[str, Path] = {
+            "blueprints_dir": blueprints_dir,
+            "live_json": blueprints_dir / f"{slug}-blueprint.json",
+            "alias_html": self.gallery.bundles_dir / f"{slug}-blueprint.html",
+        }
+        if job_id is not None:
+            jid = validate_identifier(job_id, "job_id")
+            staging_dir = (self.state_dir / "staging" / jid).resolve()
+            out["staging_dir"] = staging_dir
+            out["staged_json"] = staging_dir / f"{slug}-blueprint.json"
+            out["staged_html"] = staging_dir / f"{slug}-blueprint.html"
+        return out
+
+    def assert_ready_for_blueprint(self, *, program: str) -> dict[str, Any]:
+        code = validate_program_code(program)
+        prog = self._require_program(code)
+        self._assert_phase(prog, BLUEPRINT_ALLOWED_PHASES, "run_blueprint")
+        return prog
+
+    def prepare_blueprint_target(self, *, program: str, job_id: str) -> dict[str, Any]:
+        """Validate phase, allocate monotonic target_version, and prepare job-scoped staging paths outside bundles/."""
+        code = validate_program_code(program)
+        jid = validate_identifier(job_id, "job_id")
+        p = self._prog_path(code)
+        with file_lock(p):
+            prog = self._require_program(code)
+            self._assert_phase(prog, BLUEPRINT_ALLOWED_PHASES, "run_blueprint")
+            raw_ver = prog.get("blueprint_version")
+            prev_ver = raw_ver if (isinstance(raw_ver, int) and not isinstance(raw_ver, bool) and raw_ver >= 1) else 0
+            target_version = prev_ver + 1
+        paths = self.blueprint_paths(code, job_id=jid)
+        paths["staging_dir"].mkdir(parents=True, exist_ok=True)
+        return {
+            "target_version": target_version,
+            "staged_json": str(paths["staged_json"]),
+            "staged_html": str(paths["staged_html"]),
+            "prior_json": str(paths["live_json"]) if paths["live_json"].is_file() else "",
+        }
+
+    @staticmethod
+    def _atomic_write_bytes(dest: Path, raw: bytes, *, mode: int = 0o644) -> None:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            os.fchmod(fd, mode)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, dest)
+        except BaseException:
+            tmp_path.unlink(missing_ok=True)
+            raise
+
+    def record_blueprint(
+        self,
+        *,
+        program: str,
+        job_id: str,
+        staged_html: Path | str,
+        staged_json: Path | str,
+        version: int,
+        expected_version: int,
+    ) -> dict[str, Any]:
+        """Atomically validate and publish staged Blueprint artifacts into gallery and blueprints_dir."""
+        code = validate_program_code(program)
+        jid = validate_identifier(job_id, "job_id")
+        ver = require_positive_int(version, "blueprint_version")
+        exp_ver = require_positive_int(expected_version, "expected_blueprint_version")
+        p = self._prog_path(code)
+        paths = self.blueprint_paths(code, job_id=jid)
+        staging_root = paths["staging_dir"]
+        html_src = Path(staged_html).resolve()
+        json_src = Path(staged_json).resolve()
+        if not html_src.is_relative_to(staging_root) or not json_src.is_relative_to(staging_root):
+            raise RailViolation("invalid_staging_path", "Staged blueprint paths must reside inside job staging directory.")
+        with file_lock(p):
+            prog = self._require_program(code)
+            if str(prog.get("last_blueprint_job_id") or "") == jid and prog.get("blueprint_html"):
+                return self.get_program_state(code)
+            self._assert_phase(prog, BLUEPRINT_ALLOWED_PHASES, "record_blueprint")
+            raw_prev = prog.get("blueprint_version")
+            prev_ver = raw_prev if (isinstance(raw_prev, int) and not isinstance(raw_prev, bool) and raw_prev >= 1) else 0
+            if ver != exp_ver or exp_ver != prev_ver + 1:
+                raise RailViolation(
+                    "blueprint_version_mismatch",
+                    f"Blueprint version {ver} must match allocated version {exp_ver} (expected {prev_ver + 1}).",
+                )
+            if html_src.is_symlink() or not html_src.is_file():
+                raise RailViolation("missing_blueprint_html", f"Staged blueprint HTML not found: {html_src.name}.")
+            html_bytes = html_src.read_bytes()
+            if not html_bytes:
+                raise RailViolation("empty_blueprint_html", "Staged blueprint HTML file is empty.")
+            if json_src.is_symlink() or not json_src.is_file():
+                raise RailViolation("missing_blueprint_json", f"Staged blueprint JSON not found: {json_src.name}.")
+            try:
+                parsed_json = json.loads(json_src.read_text(encoding="utf-8"))
+            except ValueError as exc:
+                raise RailViolation("corrupt_blueprint_json", "Staged blueprint JSON is malformed.") from exc
+            if not isinstance(parsed_json, dict):
+                raise RailViolation("corrupt_blueprint_json", "Staged blueprint JSON must be an object.")
+            json_ver = parsed_json.get("version")
+            if isinstance(json_ver, bool) or json_ver != ver:
+                raise RailViolation(
+                    "blueprint_json_version_mismatch",
+                    f"Staged blueprint JSON version {json_ver!r} does not match allocated version {ver}.",
+                )
+            ver_html_name = validate_bundle_name(f"{code.lower()}-blueprint-v{ver}.html")
+            alias_html_name = validate_bundle_name(f"{code.lower()}-blueprint.html")
+            ver_html_dest = self.gallery.bundles_dir / ver_html_name
+            alias_html_dest = self.gallery.bundles_dir / alias_html_name
+            self._atomic_write_bytes(ver_html_dest, html_bytes, mode=0o644)
+            self._atomic_write_bytes(alias_html_dest, html_bytes, mode=0o644)
+            self._atomic_write_bytes(paths["live_json"], json_src.read_bytes(), mode=0o644)
+            html_sha = hashlib.sha256(html_bytes).hexdigest()
+            prog["blueprint_html"] = ver_html_name
+            prog["blueprint_version"] = ver
+            prog["blueprint_sha256"] = html_sha
+            prog["last_blueprint_job_id"] = jid
+            prog["updated_at"] = now_utc()
+            atomic_write_json(p, prog)
+        shutil.rmtree(staging_root, ignore_errors=True)
+        append_audit_jsonl(
+            self.audit_path,
+            {"event": "record_blueprint", "program": code, "job_id": jid, "html": ver_html_name, "version": ver, "sha256": html_sha[:16]},
+        )
         return self.get_program_state(code)

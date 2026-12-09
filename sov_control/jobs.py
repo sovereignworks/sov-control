@@ -1,6 +1,7 @@
 """Bounded asynchronous job runner (max 1 active job per program) with restart reconciliation."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import secrets
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from .models import (
+    DEFAULT_BLUEPRINT_FAMILY,
+    DEFAULT_BLUEPRINT_MODEL,
     PHASE_CHUNGUS,
     VALID_CHUNGUS_SEQUENCES,
     RailViolation,
@@ -18,39 +21,113 @@ from .models import (
     atomic_write_json,
     file_lock,
     now_utc,
+    require_positive_int,
+    sanitize_untrusted_text,
+    validate_blueprint_family,
+    validate_blueprint_feedback,
+    validate_blueprint_model,
     validate_identifier,
     validate_program_code,
 )
 from .state_machine import ControlPlane
 
 StageRunner = Callable[[str, dict[str, Any]], dict[str, Any]]
+_SAFE_ERR_KEYS = ("call_id", "lane_key", "screens_count", "coverage_pct")
+
+
+def _extract_safe_failure(stage: str, returncode: int, raw_stdout: str) -> dict[str, Any]:
+    """Build an authoritative failure payload from child exit code + stdout without trusting child ok/stage."""
+    out = raw_stdout.strip()
+    if not out:
+        return {"error": f"exit_{returncode}", "ok": False, "stage": stage, "exit_code": returncode}
+    try:
+        parsed = json.loads(out)
+    except ValueError:
+        return {
+            "error": f"exit_{returncode}_unparseable_stdout",
+            "detail": sanitize_untrusted_text(out, max_len=240),
+            "ok": False,
+            "stage": stage,
+            "exit_code": returncode,
+        }
+    if not isinstance(parsed, dict):
+        return {
+            "error": f"exit_{returncode}_non_object_stdout",
+            "ok": False,
+            "stage": stage,
+            "exit_code": returncode,
+        }
+    err_msg = sanitize_untrusted_text(str(parsed.get("error") or f"exit_{returncode}"), max_len=300)
+    result: dict[str, Any] = {"error": err_msg}
+    for key in _SAFE_ERR_KEYS:
+        if key in parsed and isinstance(parsed[key], (str, int, float)):
+            val = parsed[key]
+            result[key] = sanitize_untrusted_text(val, max_len=160) if isinstance(val, str) else val
+    val_errs = parsed.get("validation_errors")
+    if isinstance(val_errs, list):
+        result["validation_errors"] = [sanitize_untrusted_text(str(e), max_len=200) for e in val_errs[:10]]
+    # Authoritative keys LAST so child stdout can never spoof success or stage identity
+    result["ok"] = False
+    result["stage"] = stage
+    result["exit_code"] = returncode
+    return result
 
 
 def _default_plan_runner(stage: str, params: dict[str, Any]) -> dict[str, Any]:
-    cmd = [
-        "/usr/bin/python3", "-m", "sov_qa.plan", stage,
-        "--program", params["program"], "--repo", params["repo_slug"],
-        "--agent-token-file", params["agent_token_file"], "--agile-token-file", params["agile_token_file"],
-    ]
-    if params.get("sprint_id"):
-        cmd.extend(["--sprint-id", params["sprint_id"]])
-    if params.get("oracle_contract_path"):
-        cmd.extend(["--oracle-contract", params["oracle_contract_path"]])
-    if params.get("human_feedback"):
-        cmd.extend(["--human-feedback", params["human_feedback"]])
-    env = {**os.environ, "PYTHONPATH": "/opt/sovworks/sov-qa/current"}
+    if stage == "blueprint":
+        py_bin = os.environ.get("SOV_WORKFLOW_PYTHON", "/opt/sovworks/workflow-venv/bin/python")
+        cmd = [
+            py_bin, "-m", "sov_workflow.blueprint",
+            f"--program={params['program']}",
+            f"--repo={params['repo_slug']}",
+            f"--agent-token-file={params['agent_token_file']}",
+            f"--agile-token-file={params['agile_token_file']}",
+            f"--blueprint-json-out={params['blueprint_json_out']}",
+            f"--html-out={params['html_out']}",
+            f"--select-family={params['select_family']}",
+            f"--select-model={params['select_model']}",
+        ]
+        if params.get("prior_blueprint_json"):
+            cmd.append(f"--prior-blueprint-json={params['prior_blueprint_json']}")
+        if params.get("target_version") is not None:
+            cmd.append(f"--target-version={int(params['target_version'])}")
+        if params.get("human_feedback"):
+            cmd.append(f"--human-feedback={params['human_feedback']}")
+        env = dict(os.environ)
+    else:
+        cmd = [
+            "/usr/bin/python3", "-m", "sov_qa.plan", stage,
+            "--program", params["program"], "--repo", params["repo_slug"],
+            "--agent-token-file", params["agent_token_file"], "--agile-token-file", params["agile_token_file"],
+        ]
+        if params.get("sprint_id"):
+            cmd.extend(["--sprint-id", params["sprint_id"]])
+        if params.get("oracle_contract_path"):
+            cmd.extend(["--oracle-contract", params["oracle_contract_path"]])
+        if params.get("human_feedback"):
+            cmd.extend(["--human-feedback", params["human_feedback"]])
+        env = {**os.environ, "PYTHONPATH": "/opt/sovworks/sov-qa/current"}
     try:
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1200, check=False)
+    except FileNotFoundError as exc:
+        err_code = f"workflow_python_missing:{exc.filename or cmd[0]}" if stage == "blueprint" else f"subprocess_missing:{exc}"
+        return {"ok": False, "stage": stage, "error": sanitize_untrusted_text(err_code, max_len=240)}
     except (subprocess.TimeoutExpired, OSError) as exc:
-        return {"ok": False, "stage": stage, "error": f"subprocess_error:{exc}"}
-    out = proc.stdout.strip()
+        return {"ok": False, "stage": stage, "error": sanitize_untrusted_text(f"subprocess_error:{exc}", max_len=240)}
     if proc.returncode != 0:
-        return {"ok": False, "stage": stage, "error": f"exit_{proc.returncode}"}
+        return _extract_safe_failure(stage, proc.returncode, proc.stdout)
+    out = proc.stdout.strip()
     try:
         parsed = json.loads(out)
-        return parsed if isinstance(parsed, dict) else {"ok": True, "stage": stage}
     except ValueError:
+        if stage == "blueprint":
+            return {"ok": False, "stage": stage, "error": "blueprint_unparseable_stdout"}
         return {"ok": True, "stage": stage}
+    if not isinstance(parsed, dict):
+        if stage == "blueprint":
+            return {"ok": False, "stage": stage, "error": "blueprint_non_object_stdout"}
+        return {"ok": True, "stage": stage}
+    return parsed
 
 
 class JobManager:
@@ -169,14 +246,37 @@ class JobManager:
             results: list[dict[str, Any]] = []
             try:
                 for st in seq:
-                    res = self.stage_runner(st, {
+                    stage_params: dict[str, Any] = {
                         "program": code, "repo_slug": prog["repo_slug"],
                         "agent_token_file": self.agent_token_file, "agile_token_file": self.agile_token_file,
-                    })
+                    }
+                    bp_target: dict[str, Any] | None = None
+                    if st == "blueprint":
+                        bp_target = self.control.prepare_blueprint_target(program=code, job_id=job_id)
+                        stage_params.update({
+                            "blueprint_json_out": bp_target["staged_json"],
+                            "html_out": bp_target["staged_html"],
+                            "prior_blueprint_json": bp_target["prior_json"],
+                            "target_version": bp_target["target_version"],
+                            "select_family": DEFAULT_BLUEPRINT_FAMILY,
+                            "select_model": DEFAULT_BLUEPRINT_MODEL,
+                        })
+                    res = self.stage_runner(st, stage_params)
                     results.append(res)
                     if not res.get("ok"):
                         self._finish_job(code, job_id, status="failed", results=results, error=f"stage_{st}_failed")
                         return
+                    if st == "blueprint":
+                        assert bp_target is not None
+                        ver = require_positive_int(res.get("version"), "blueprint_version")
+                        self.control.record_blueprint(
+                            program=code,
+                            job_id=job_id,
+                            staged_html=bp_target["staged_html"],
+                            staged_json=bp_target["staged_json"],
+                            version=ver,
+                            expected_version=int(bp_target["target_version"]),
+                        )
                 sprints = self.control.agile.rpc("list_sprints", program_code=code) or []
                 planned = sorted(
                     (s for s in sprints if isinstance(s, dict) and str(s.get("status") or "").lower() == "planned"),
@@ -250,3 +350,81 @@ class JobManager:
             raise
         self._launch(code, job_id, _worker)
         return {"ok": True, "job_id": job_id, "program": code, "kind": "sprint_review", "status": "running", "sprint_id": sid}
+
+    def start_blueprint(
+        self,
+        *,
+        program: str,
+        human_feedback: str = "",
+        select_family: str = DEFAULT_BLUEPRINT_FAMILY,
+        select_model: str = DEFAULT_BLUEPRINT_MODEL,
+    ) -> dict[str, Any]:
+        code = validate_program_code(program)
+        family = validate_blueprint_family(select_family)
+        model = validate_blueprint_model(select_model)
+        feedback = validate_blueprint_feedback(human_feedback)
+        fb_sha = hashlib.sha256(feedback.encode("utf-8")).hexdigest()[:16] if feedback else ""
+        prog = self.control.assert_ready_for_blueprint(program=code)
+        if self.workflow_backend is not None:
+            job_id = str(
+                self.workflow_backend.enqueue_blueprint(
+                    program=code,
+                    repo_slug=str(prog["repo_slug"]),
+                    human_feedback=feedback,
+                    select_family=family,
+                    select_model=model,
+                    human_feedback_sha256=fb_sha,
+                )
+            )
+            return {
+                "ok": True, "job_id": job_id, "program": code, "kind": "blueprint", "status": "running",
+                "select_family": family, "select_model": model, "backend": "dbos",
+            }
+        rec = self._reserve_slot(code, "blueprint", {"select_family": family, "select_model": model})
+        job_id = str(rec["job_id"])
+
+        def _worker() -> None:
+            results: list[dict[str, Any]] = []
+            try:
+                bp_target = self.control.prepare_blueprint_target(program=code, job_id=job_id)
+                res = self.stage_runner("blueprint", {
+                    "program": code, "repo_slug": prog["repo_slug"],
+                    "agent_token_file": self.agent_token_file, "agile_token_file": self.agile_token_file,
+                    "blueprint_json_out": bp_target["staged_json"], "html_out": bp_target["staged_html"],
+                    "prior_blueprint_json": bp_target["prior_json"], "target_version": bp_target["target_version"],
+                    "human_feedback": feedback, "select_family": family, "select_model": model,
+                })
+                results.append(res)
+                if not res.get("ok"):
+                    self._finish_job(code, job_id, status="failed", results=results, error=str(res.get("error") or "blueprint_failed"))
+                    return
+                ver = require_positive_int(res.get("version"), "blueprint_version")
+                self.control.record_blueprint(
+                    program=code,
+                    job_id=job_id,
+                    staged_html=bp_target["staged_html"],
+                    staged_json=bp_target["staged_json"],
+                    version=ver,
+                    expected_version=int(bp_target["target_version"]),
+                )
+                self._finish_job(code, job_id, status="succeeded", results=results)
+            except Exception as exc:  # noqa: BLE001
+                self._finish_job(code, job_id, status="failed", results=results, error=sanitize_untrusted_text(str(exc), max_len=300))
+
+        try:
+            append_audit_jsonl(
+                self.control.audit_path,
+                {
+                    "event": "start_blueprint",
+                    "program": code,
+                    "job_id": job_id,
+                    "select_family": family,
+                    "select_model": model,
+                    "human_feedback_sha256": fb_sha,
+                },
+            )
+        except BaseException:
+            self._release_slot(code, job_id)
+            raise
+        self._launch(code, job_id, _worker)
+        return {"ok": True, "job_id": job_id, "program": code, "kind": "blueprint", "status": "running", "select_family": family, "select_model": model}
