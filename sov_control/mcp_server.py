@@ -40,7 +40,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     {"name": "lock_vision", "description": "Transition VISION_NEGOTIATION -> CHUNGUS_READY after verifying Vision + MVP exist in sov-agile.", "inputSchema": {"type": "object", "required": ["program", "note"], "properties": {"program": {"type": "string"}, "note": {"type": "string"}}}},
     {"name": "run_chungus", "description": "Launch async Big Chungus pipeline (valid sequences always include audit, with optional trailing blueprint; max 1 active job per program).", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}, "stages": {"type": "array", "items": {"type": "string"}}}}},
     {"name": "run_blueprint", "description": "Launch async Whole-App Visual Blueprint synthesis/revision via top model in sov-agent (validates 100% epic coverage + renders Desktop/Phone HTML5 Blueprint + Playwright self-checks).", "inputSchema": {"type": "object", "required": ["program"], "additionalProperties": False, "properties": {"program": {"type": "string"}, "human_feedback": {"type": "string", "maxLength": MAX_BLUEPRINT_FEEDBACK_CHARS}, "select_family": {"type": "string", "enum": sorted(ALLOWED_BLUEPRINT_FAMILIES)}, "select_model": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$", "maxLength": 64}}}},
-    {"name": "request_pillar_approval", "description": "Create a human confirmation request pinning Functionality (visions+MVPs), GUI (Whole-App Blueprint HTML), and/or Architecture digests; all 3 pillars must be approved before sprint start when a Blueprint exists.", "inputSchema": {"type": "object", "required": ["program"], "additionalProperties": False, "properties": {"program": {"type": "string"}, "pillars": {"type": "array", "items": {"type": "string", "enum": list(APPROVAL_PILLARS)}, "minItems": 1}, "summary": {"type": "string", "maxLength": 300}}}},
+    {"name": "request_pillar_approval", "description": "Create a human confirmation request pinning Functionality (visions+MVPs+coverage), GUI (Whole-App Blueprint HTML+screens), and/or Architecture (Blueprint JSON+invariants+contract) digests; all 3 pillars must be approved before sprint start when a Blueprint exists.", "inputSchema": {"type": "object", "required": ["program"], "additionalProperties": False, "properties": {"program": {"type": "string"}, "pillars": {"type": "array", "items": {"type": "string", "enum": list(APPROVAL_PILLARS)}, "minItems": 1, "uniqueItems": True}, "summary": {"type": "string", "maxLength": 300}}}},
     {"name": "get_job", "description": "Inspect status and results of an async factory job (run_chungus, run_blueprint, or submit_sprint_review).", "inputSchema": {"type": "object", "required": ["job_id"], "properties": {"job_id": {"type": "string"}}}},
     {"name": "generate_pre_sprint_preview", "description": "Generate Living Oracle v1 + Pre-Sprint HTML5 Explainer for a planned sprint (valid in PRE_SPRINT_REVIEW or BACKLOG_REEVAL_DONE).", "inputSchema": {"type": "object", "required": ["program", "sprint_id", "seed"], "properties": {"program": {"type": "string"}, "sprint_id": {"type": "string"}, "seed": {"type": "object"}}}},
     {"name": "request_sprint_approval", "description": "Validate all sprint-start rails and create a human-only confirmation request pinning HTML/contract/story digests.", "inputSchema": {"type": "object", "required": ["program", "sprint_id"], "properties": {"program": {"type": "string"}, "sprint_id": {"type": "string"}, "summary": {"type": "string"}}}},
@@ -344,9 +344,9 @@ def _render_gallery_index(control: ControlPlane, gallery: BundleGallery, *, wf_s
         if st.get("pillar_approval_required") and isinstance(st.get("pillar_approvals"), dict):
             b_items = []
             for pkey in APPROVAL_PILLARS:
-                pinfo = st["pillar_approvals"].get(pkey) or {}
-                pst = str(pinfo.get("status") or "pending")
-                cls = "ok" if pst == "approved" else ("bad" if pst in ("rejected", "error") else "warn")
+                pinfo = st["pillar_approvals"].get(pkey)
+                pst = str(pinfo.get("status") or "unknown") if isinstance(pinfo, dict) else "unknown"
+                cls = "ok" if pst == "approved" else ("bad" if pst in ("rejected", "error", "unknown") else "warn")
                 b_items.append(f'<span class="pill {cls}">{html.escape(pkey.title())}: {html.escape(pst)}</span>')
             pillar_badges = f'<div class="row" style="margin-top:8px">{"".join(b_items)}</div>'
         prog_cards.append(
@@ -394,6 +394,8 @@ def _render_approval_inspection_page(rec: dict[str, Any]) -> str:
         ("Approval ID", rec.get("approval_id")), ("Status", rec.get("status")),
         ("Program", rec.get("program")), ("Kind", rec.get("kind")), ("Sprint ID", rec.get("sprint_id")),
     ]
+    if rec.get("summary"):
+        facts.append(("Summary", rec.get("summary")))
     if rec.get("story_count") is not None:
         facts.append(("Story Count", rec.get("story_count")))
     if rec.get("contract_version") is not None:
@@ -408,9 +410,12 @@ def _render_approval_inspection_page(rec: dict[str, Any]) -> str:
         facts.append(("Blueprint Version", f"v{rec.get('blueprint_version')}"))
     if isinstance(rec.get("pillars"), list):
         facts.append(("Pillars", ", ".join(str(p) for p in rec["pillars"])))
+    if isinstance(rec.get("pillar_inventory"), dict):
+        for pk, inv in rec["pillar_inventory"].items():
+            facts.append((f"Pinned {str(pk).title()}", str(inv)))
     if isinstance(rec.get("pillar_digests"), dict):
         for pk, pv in rec["pillar_digests"].items():
-            facts.append((f"Pillar {str(pk).title()} SHA-256", str(pv)[:16]))
+            facts.append((f"Pillar {str(pk).title()} SHA-256", str(pv)))
     rows = "".join(f"<tr><th>{html.escape(k)}</th><td><code>{html.escape(str(v))}</code></td></tr>" for k, v in facts)
     extra = ""
     if rec.get("blueprint_url"):

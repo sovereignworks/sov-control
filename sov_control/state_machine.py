@@ -37,6 +37,7 @@ from .models import (
     atomic_write_json,
     canonical_sha256,
     file_lock,
+    is_sha256_hex,
     now_utc,
     require_positive_int,
     resolve_oracle_amendment_in_file,
@@ -733,13 +734,16 @@ class ControlPlane:
             alias_html_name = validate_bundle_name(f"{code.lower()}-blueprint.html")
             ver_html_dest = self.gallery.bundles_dir / ver_html_name
             alias_html_dest = self.gallery.bundles_dir / alias_html_name
+            json_bytes = json_src.read_bytes()
             self._atomic_write_bytes(ver_html_dest, html_bytes, mode=0o644)
             self._atomic_write_bytes(alias_html_dest, html_bytes, mode=0o644)
-            self._atomic_write_bytes(paths["live_json"], json_src.read_bytes(), mode=0o644)
+            self._atomic_write_bytes(paths["live_json"], json_bytes, mode=0o644)
             html_sha = hashlib.sha256(html_bytes).hexdigest()
+            json_sha = hashlib.sha256(json_bytes).hexdigest()
             prog["blueprint_html"] = ver_html_name
             prog["blueprint_version"] = ver
             prog["blueprint_sha256"] = html_sha
+            prog["blueprint_json_sha256"] = json_sha
             prog["last_blueprint_job_id"] = jid
             prog["updated_at"] = now_utc()
             atomic_write_json(p, prog)
@@ -750,53 +754,110 @@ class ControlPlane:
         )
         return self.get_program_state(code)
 
-    def _compute_pillar_digests(self, code: str, prog: dict[str, Any]) -> dict[str, str]:
+    @staticmethod
+    def _validate_agile_list(raw: Any, label: str) -> list[dict[str, Any]]:
+        if not isinstance(raw, list) or not raw:
+            raise RailViolation("invalid_agile_response", f"Expected non-empty list from sov-agile for {label}.")
+        validated: list[dict[str, Any]] = []
+        for idx, item in enumerate(raw):
+            if not isinstance(item, dict):
+                raise RailViolation("invalid_agile_response", f"Malformed {label}[{idx}] entry from sov-agile.")
+            item_id = item.get("id")
+            if not isinstance(item_id, str) or not item_id.strip():
+                raise RailViolation("invalid_agile_response", f"Missing id in {label}[{idx}] from sov-agile.")
+            validated.append(item)
+        return sorted(validated, key=lambda x: str(x["id"]))
+
+    def _compute_pillar_digests(self, code: str, prog: dict[str, Any]) -> tuple[dict[str, str], dict[str, str]]:
         bp_html = str(prog.get("blueprint_html") or "")
         if not bp_html or not self.gallery.exists_regular(bp_html):
             raise RailViolation("missing_blueprint_html", "Run Whole-App Blueprint before requesting 3-pillar sign-off.")
+        recorded_bp_sha = prog.get("blueprint_sha256")
+        if not is_sha256_hex(recorded_bp_sha):
+            raise RailViolation("missing_blueprint_digest", f"Program {code} is missing a valid recorded blueprint_sha256.")
         live_bp_sha = self.gallery.sha256_of(bp_html)
-        recorded_bp_sha = str(prog.get("blueprint_sha256") or "")
-        if recorded_bp_sha and live_bp_sha != recorded_bp_sha:
+        if live_bp_sha != recorded_bp_sha:
             raise RailViolation("blueprint_html_tampered", f"Live Blueprint {bp_html} digest does not match recorded SHA-256.")
-        visions_raw = self.agile.rpc("list_visions", program_code=code) or []
-        mvps_raw = self.agile.rpc("list_mvps", program_code=code) or []
-        visions = sorted(
-            [
-                {"id": str(v.get("id") or ""), "version": v.get("version"), "title": str(v.get("title") or "")}
-                for v in visions_raw if isinstance(v, dict)
-            ],
-            key=lambda x: (str(x["id"]), str(x["version"])),
-        )
-        mvps = sorted(
-            [
-                {"id": str(m.get("id") or ""), "title": str(m.get("title") or ""), "goal": str(m.get("goal") or "")}
-                for m in mvps_raw if isinstance(m, dict)
-            ],
-            key=lambda x: (str(x["id"]), str(x["title"])),
-        )
+
+        paths = self.blueprint_paths(code)
+        live_json_path = paths["live_json"]
+        if live_json_path.is_symlink() or not live_json_path.is_file():
+            raise RailViolation("missing_blueprint_json", f"Live Blueprint JSON {live_json_path.name} not found.")
+        recorded_json_sha = prog.get("blueprint_json_sha256")
+        if not is_sha256_hex(recorded_json_sha):
+            raise RailViolation("missing_blueprint_digest", f"Program {code} is missing a valid recorded blueprint_json_sha256.")
+        json_bytes = live_json_path.read_bytes()
+        live_json_sha = hashlib.sha256(json_bytes).hexdigest()
+        if live_json_sha != recorded_json_sha:
+            raise RailViolation("blueprint_json_tampered", f"Live Blueprint JSON {live_json_path.name} digest does not match recorded SHA-256.")
+        try:
+            bp_record = json.loads(json_bytes.decode("utf-8"))
+        except ValueError as exc:
+            raise RailViolation("corrupt_blueprint_json", "Live Blueprint JSON is malformed.") from exc
+        if not isinstance(bp_record, dict) or not isinstance(bp_record.get("blueprint"), dict):
+            raise RailViolation("corrupt_blueprint_json", "Live Blueprint JSON missing blueprint payload.")
+        bp_payload = bp_record["blueprint"]
+
+        visions = self._validate_agile_list(self.agile.rpc("list_visions", program_code=code), "visions")
+        mvps = self._validate_agile_list(self.agile.rpc("list_mvps", program_code=code), "mvps")
         bp_ver = prog.get("blueprint_version")
-        return {
-            "functionality": canonical_sha256({"program": code, "visions": visions, "mvps": mvps, "blueprint_version": bp_ver}),
-            "gui": live_bp_sha,
-            "architecture": canonical_sha256({"program": code, "repo_slug": str(prog.get("repo_slug") or ""), "blueprint_version": bp_ver, "blueprint_sha256": live_bp_sha}),
+        raw_cov = bp_record.get("coverage")
+        coverage: dict[str, Any] = raw_cov if isinstance(raw_cov, dict) else {}
+        screens = bp_payload.get("screens") if isinstance(bp_payload.get("screens"), list) else []
+        invariants = bp_payload.get("ui_invariants") if isinstance(bp_payload.get("ui_invariants"), list) else []
+        navigation = bp_payload.get("navigation") if isinstance(bp_payload.get("navigation"), list) else []
+        csum = self.contracts.read_summary(str(prog.get("oracle_contract_path") or "")) if prog.get("oracle_contract_path") else None
+        contract_sha = str(csum.get("sha256") or "") if (isinstance(csum, dict) and csum.get("exists")) else ""
+
+        digests = {
+            "functionality": canonical_sha256({
+                "program": code,
+                "visions": visions,
+                "mvps": mvps,
+                "coverage": coverage,
+                "blueprint_version": bp_ver,
+            }),
+            "gui": canonical_sha256({
+                "blueprint_html_sha256": live_bp_sha,
+                "design_system": bp_payload.get("design_system"),
+                "shell": bp_payload.get("shell"),
+                "screens": screens,
+            }),
+            "architecture": canonical_sha256({
+                "program": code,
+                "repo_slug": str(prog.get("repo_slug") or ""),
+                "blueprint_json_sha256": live_json_sha,
+                "ui_invariants": invariants,
+                "navigation": navigation,
+                "oracle_contract_sha256": contract_sha,
+            }),
         }
+        cov_pct = coverage.get("coverage_pct")
+        inventory = {
+            "functionality": f"{len(visions)} vision(s), {len(mvps)} MVP(s), Blueprint v{bp_ver} epic coverage={cov_pct if cov_pct is not None else 'n/a'}%",
+            "gui": f"Blueprint v{bp_ver} HTML ({live_bp_sha[:12]}…), {len(screens)} Desktop+Phone screen(s)",
+            "architecture": f"Repo {prog.get('repo_slug')}, Blueprint JSON ({live_json_sha[:12]}…), {len(invariants)} UI invariant(s), {len(navigation)} nav target(s), contract={contract_sha[:12] or 'none'}",
+        }
+        return digests, inventory
 
     def _evaluate_pillar_status(self, code: str, prog: dict[str, Any], *, strict: bool) -> dict[str, Any]:
         bp_html = str(prog.get("blueprint_html") or "")
         if not bp_html:
-            return {"required": False, "all_approved": True, "missing_or_stale": [], "pillars": {}}
+            return {"required": False, "all_approved": True, "missing_or_stale": [], "pillars": {}, "inventory": {}}
         try:
-            current = self._compute_pillar_digests(code, prog)
+            current, inventory = self._compute_pillar_digests(code, prog)
         except Exception as exc:  # noqa: BLE001
             if strict:
                 if isinstance(exc, RailViolation):
                     raise
                 raise RailViolation("pillar_digest_unavailable", f"Failed to verify pillar digests: {type(exc).__name__}") from exc
+            err_code = exc.code if isinstance(exc, RailViolation) else type(exc).__name__
             return {
                 "required": True,
                 "all_approved": False,
                 "missing_or_stale": list(APPROVAL_PILLARS),
-                "pillars": {p: {"status": "error", "error": type(exc).__name__} for p in APPROVAL_PILLARS},
+                "pillars": {p: {"status": "error", "error": err_code} for p in APPROVAL_PILLARS},
+                "inventory": {},
             }
         saved_map = prog.get("pillar_approvals")
         saved = saved_map if isinstance(saved_map, dict) else {}
@@ -807,10 +868,12 @@ class ControlPlane:
             cur_d = current[p]
             if rec is None:
                 st = "pending"
+            elif str(rec.get("digest") or "") != cur_d:
+                st = "stale"
+            elif rec.get("decision") == "approve":
+                st = "approved"
             elif rec.get("decision") == "reject":
                 st = "rejected"
-            elif rec.get("decision") == "approve" and str(rec.get("digest") or "") == cur_d:
-                st = "approved"
             else:
                 st = "stale"
             if st != "approved":
@@ -819,6 +882,7 @@ class ControlPlane:
                 "status": st,
                 "current_digest": cur_d,
                 "approved_digest": str(rec.get("digest") or "") if rec else "",
+                "inventory": inventory[p],
                 "reviewer": str(rec.get("reviewer") or "") if rec else "",
                 "resolved_at": str(rec.get("resolved_at") or "") if rec else "",
                 "blueprint_version": rec.get("blueprint_version") if rec else None,
@@ -828,6 +892,7 @@ class ControlPlane:
             "all_approved": len(missing_or_stale) == 0,
             "missing_or_stale": missing_or_stale,
             "pillars": pillars_out,
+            "inventory": inventory,
         }
 
     def request_pillar_approval(
@@ -839,11 +904,14 @@ class ControlPlane:
     ) -> dict[str, Any]:
         """Create a pinned human confirmation request for functionality, gui, and/or architecture sign-off."""
         code = validate_program_code(program)
-        target_pillars = validate_pillars(pillars)
+        target_pillars = validate_pillars(pillars, allow_none=True)
+        if len(summary) > 300:
+            raise RailViolation("invalid_summary", "summary must not exceed 300 characters.")
         prog = self._require_program(code)
         self._assert_phase(prog, PILLAR_SIGNOFF_PHASES, "request_pillar_approval")
-        digests = self._compute_pillar_digests(code, prog)
+        digests, inventory = self._compute_pillar_digests(code, prog)
         pinned = {p: digests[p] for p in target_pillars}
+        pinned_inv = {p: inventory[p] for p in target_pillars}
         bp_html = str(prog["blueprint_html"])
         bp_url = self.gallery.url_for(bp_html)
         bp_ver = prog.get("blueprint_version")
@@ -853,11 +921,12 @@ class ControlPlane:
             "sprint_id": str(prog.get("current_sprint_id") or ""),
             "pillars": list(target_pillars),
             "pillar_digests": pinned,
+            "pillar_inventory": pinned_inv,
             "blueprint_html": bp_html,
             "blueprint_url": bp_url,
             "blueprint_version": bp_ver,
-            "blueprint_sha256": digests["gui"],
-            "summary": summary.strip()[:300] or f"Approve {', '.join(target_pillars)} for {code} (Blueprint v{bp_ver})",
+            "blueprint_sha256": str(prog["blueprint_sha256"]),
+            "summary": summary.strip() or f"Approve {', '.join(target_pillars)} for {code} (Blueprint v{bp_ver})",
         })
         aid = str(rec["approval_id"])
         append_audit_jsonl(
@@ -871,25 +940,35 @@ class ControlPlane:
             "status": "pending_human_confirmation",
             "pillars": list(target_pillars),
             "pillar_digests": pinned,
+            "pillar_inventory": pinned_inv,
             "blueprint_url": bp_url,
             "confirm_url": f"{self.gallery.gallery_base_url}/confirm/{aid}",
             "expires_at": rec["expires_at"],
-            "human_command": f"sudo sov-control-approve {aid} --decision approve --note 'Approved functionality, GUI, and architecture'",
+            "human_command": f"sudo sov-control-approve {aid} --decision approve --note 'Approved {', '.join(target_pillars)}'",
         }
 
     def _execute_pillar_signoff(self, rec: dict[str, Any], *, decision: str, reviewer: str, note: str) -> dict[str, Any]:
         code = str(rec["program"])
-        target_pillars = validate_pillars(rec.get("pillars"))
+        raw_pillars = rec.get("pillars")
+        if not isinstance(raw_pillars, list) or not raw_pillars:
+            raise RailViolation("corrupt_pillar_approval", "Approval record missing explicit pillars list.")
+        try:
+            target_pillars = validate_pillars(raw_pillars, allow_none=False)
+        except RailViolation as exc:
+            raise RailViolation("corrupt_pillar_approval", f"Approval record has invalid pillars: {exc.message}") from exc
         pinned = rec.get("pillar_digests")
-        if not isinstance(pinned, dict):
-            raise RailViolation("corrupt_pillar_approval", "Approval record missing pillar_digests.")
+        if not isinstance(pinned, dict) or set(pinned.keys()) != set(target_pillars):
+            raise RailViolation("corrupt_pillar_approval", "Approval record pillar_digests keys do not match pillars.")
+        for pillar in target_pillars:
+            if not is_sha256_hex(pinned.get(pillar)):
+                raise RailViolation("corrupt_pillar_approval", f"Approval record has invalid SHA-256 digest for pillar {pillar!r}.")
         p = self._prog_path(code)
         with file_lock(p):
             prog = self._require_program(code)
             self._assert_phase(prog, PILLAR_SIGNOFF_PHASES, "confirm_pillar_signoff")
-            live = self._compute_pillar_digests(code, prog)
+            live, _ = self._compute_pillar_digests(code, prog)
             for pillar in target_pillars:
-                if str(pinned.get(pillar) or "") != live[pillar]:
+                if pinned[pillar] != live[pillar]:
                     raise RailViolation(
                         "pillar_digest_drifted",
                         f"Pillar {pillar!r} artifact changed since approval was requested; re-request approval.",

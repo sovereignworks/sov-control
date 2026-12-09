@@ -61,6 +61,7 @@ _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _LOOP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _BLUEPRINT_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _DSN_CRED_RE = re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)")
 
 
@@ -177,9 +178,11 @@ def validate_blueprint_feedback(feedback: str) -> str:
     return cleaned
 
 
-def validate_pillars(pillars: Any) -> tuple[str, ...]:
+def validate_pillars(pillars: Any, *, allow_none: bool = True) -> tuple[str, ...]:
     if pillars is None:
-        return APPROVAL_PILLARS
+        if allow_none:
+            return APPROVAL_PILLARS
+        raise RailViolation("invalid_pillars", f"pillars must be an explicit non-empty list drawn from {list(APPROVAL_PILLARS)}.")
     if not isinstance(pillars, (list, tuple)) or not pillars:
         raise RailViolation("invalid_pillars", f"pillars must be a non-empty list drawn from {list(APPROVAL_PILLARS)}.")
     chosen: set[str] = set()
@@ -189,8 +192,14 @@ def validate_pillars(pillars: Any) -> tuple[str, ...]:
         cleaned = item.strip().lower()
         if cleaned not in APPROVAL_PILLARS:
             raise RailViolation("invalid_pillars", f"Unknown pillar {item!r}; allowed: {list(APPROVAL_PILLARS)}.")
+        if cleaned in chosen:
+            raise RailViolation("invalid_pillars", f"Duplicate pillar {cleaned!r} in pillars list.")
         chosen.add(cleaned)
     return tuple(p for p in APPROVAL_PILLARS if p in chosen)
+
+
+def is_sha256_hex(val: Any) -> bool:
+    return isinstance(val, str) and bool(_SHA256_HEX_RE.match(val))
 
 
 def require_positive_int(val: Any, label: str) -> int:
