@@ -25,11 +25,11 @@ PHASE_REEVAL_DONE = "BACKLOG_REEVAL_DONE"
 PHASE_ALLOWED_ACTIONS: dict[str, tuple[str, ...]] = {
     PHASE_INIT: ("register_program", "sync_program_state"),
     PHASE_VISION: ("lock_vision",),
-    PHASE_CHUNGUS: ("run_chungus", "run_blueprint"),
-    PHASE_PRE_SPRINT: ("run_blueprint", "generate_pre_sprint_preview", "request_sprint_approval"),
+    PHASE_CHUNGUS: ("run_chungus", "run_blueprint", "request_pillar_approval"),
+    PHASE_PRE_SPRINT: ("run_blueprint", "request_pillar_approval", "generate_pre_sprint_preview", "request_sprint_approval"),
     PHASE_RUNNING: ("get_sprint_status", "resume_paused_sprint", "request_oracle_resolution", "build_after_action"),
-    PHASE_AFTER_ACTION: ("run_blueprint", "request_oracle_resolution", "build_after_action", "submit_sprint_review"),
-    PHASE_REEVAL_DONE: ("run_blueprint", "generate_pre_sprint_preview"),
+    PHASE_AFTER_ACTION: ("run_blueprint", "request_pillar_approval", "request_oracle_resolution", "build_after_action", "submit_sprint_review"),
+    PHASE_REEVAL_DONE: ("run_blueprint", "request_pillar_approval", "generate_pre_sprint_preview"),
 }
 
 BLUEPRINT_ALLOWED_PHASES: tuple[str, ...] = (
@@ -38,6 +38,8 @@ BLUEPRINT_ALLOWED_PHASES: tuple[str, ...] = (
     PHASE_AFTER_ACTION,
     PHASE_REEVAL_DONE,
 )
+APPROVAL_PILLARS: tuple[str, ...] = ("functionality", "gui", "architecture")
+PILLAR_SIGNOFF_PHASES: tuple[str, ...] = BLUEPRINT_ALLOWED_PHASES
 DEFAULT_BLUEPRINT_FAMILY = "google"
 DEFAULT_BLUEPRINT_MODEL = "gemini-4-neon-high"
 ALLOWED_BLUEPRINT_FAMILIES: frozenset[str] = frozenset({"google", "anthropic", "openai", "xai", "meta"})
@@ -173,6 +175,22 @@ def validate_blueprint_feedback(feedback: str) -> str:
             f"Blueprint human_feedback exceeds max length of {MAX_BLUEPRINT_FEEDBACK_CHARS} characters.",
         )
     return cleaned
+
+
+def validate_pillars(pillars: Any) -> tuple[str, ...]:
+    if pillars is None:
+        return APPROVAL_PILLARS
+    if not isinstance(pillars, (list, tuple)) or not pillars:
+        raise RailViolation("invalid_pillars", f"pillars must be a non-empty list drawn from {list(APPROVAL_PILLARS)}.")
+    chosen: set[str] = set()
+    for item in pillars:
+        if not isinstance(item, str):
+            raise RailViolation("invalid_pillars", f"Each pillar must be a string drawn from {list(APPROVAL_PILLARS)}.")
+        cleaned = item.strip().lower()
+        if cleaned not in APPROVAL_PILLARS:
+            raise RailViolation("invalid_pillars", f"Unknown pillar {item!r}; allowed: {list(APPROVAL_PILLARS)}.")
+        chosen.add(cleaned)
+    return tuple(p for p in APPROVAL_PILLARS if p in chosen)
 
 
 def require_positive_int(val: Any, label: str) -> int:

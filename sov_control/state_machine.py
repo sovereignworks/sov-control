@@ -20,6 +20,7 @@ from .hooks import (
     default_init_oracle,
 )
 from .models import (
+    APPROVAL_PILLARS,
     BLUEPRINT_ALLOWED_PHASES,
     PHASE_AFTER_ACTION,
     PHASE_ALLOWED_ACTIONS,
@@ -29,6 +30,7 @@ from .models import (
     PHASE_REEVAL_DONE,
     PHASE_RUNNING,
     PHASE_VISION,
+    PILLAR_SIGNOFF_PHASES,
     AuthError,
     RailViolation,
     append_audit_jsonl,
@@ -41,6 +43,7 @@ from .models import (
     validate_bundle_name,
     validate_identifier,
     validate_loop_instance,
+    validate_pillars,
     validate_program_code,
     validate_repo_slug,
     validate_uat_url,
@@ -167,11 +170,15 @@ class ControlPlane:
         phase = str(prog["phase"])
         raw_bp_ver = prog.get("blueprint_version")
         bp_ver = raw_bp_ver if (isinstance(raw_bp_ver, int) and not isinstance(raw_bp_ver, bool) and raw_bp_ver >= 1) else None
+        pillar_status = self._evaluate_pillar_status(prog_code, prog, strict=False)
         return {
             "ok": True, "registered": True, "program": prog_code, "repo_slug": prog.get("repo_slug"),
             "uat_url": prog.get("uat_url"), "phase": phase, "current_sprint_id": prog.get("current_sprint_id"),
             "blueprint_version": bp_ver,
             "blueprint_sha256": prog.get("blueprint_sha256"),
+            "pillar_approvals": pillar_status["pillars"],
+            "all_pillars_approved": pillar_status["all_approved"],
+            "pillar_approval_required": pillar_status["required"],
             "allowed_next_actions": list(PHASE_ALLOWED_ACTIONS.get(phase, ())), "bundle_urls": bundle_urls,
             "oracle_contract": contract_info, "updated_at": prog.get("updated_at"),
             "pending_oracle_amendments": (contract_info or {}).get("pending_amendments", []),
@@ -335,15 +342,29 @@ class ControlPlane:
             raise RailViolation("unresolved_oracle_amendments", "Resolve all pending Living Oracle amendments first.")
         stories = self._check_sprint_lint(sid)
         story_digest = self._story_set_digest(stories)
+        pillar_status = self._evaluate_pillar_status(code, prog, strict=True)
+        if pillar_status["required"] and not pillar_status["all_approved"]:
+            missing = pillar_status["missing_or_stale"]
+            raise RailViolation(
+                "missing_pillar_approvals",
+                f"Whole-App 3-pillar sign-off required before sprint approval; missing or stale: {', '.join(missing)}.",
+                current_phase=PHASE_PRE_SPRINT,
+                allowed_next_actions=PHASE_ALLOWED_ACTIONS[PHASE_PRE_SPRINT],
+                details={"missing_or_stale_pillars": missing, "pillar_approvals": pillar_status["pillars"]},
+            )
 
-        rec = self.approvals.create({
+        approval_payload: dict[str, Any] = {
             "kind": "sprint_start", "program": code, "sprint_id": sid,
             "summary": summary.strip()[:300] or f"Approve and start {code} sprint {sid} ({len(stories)} stories)",
             "pre_sprint_html": pre_name, "pre_sprint_url": self.gallery.url_for(pre_name),
             "pre_sprint_html_sha256": pre_sha, "oracle_contract_path": csum["path"],
             "oracle_contract_sha256": csum["sha256"], "contract_version": csum["version"],
             "story_count": len(stories), "story_set_sha256": story_digest,
-        })
+        }
+        if pillar_status["required"]:
+            approval_payload["pillar_digests"] = {p: info["current_digest"] for p, info in pillar_status["pillars"].items()}
+            approval_payload["blueprint_version"] = prog.get("blueprint_version")
+        rec = self.approvals.create(approval_payload)
         aid = str(rec["approval_id"])
         append_audit_jsonl(self.audit_path, {"event": "request_sprint_approval", "approval_id": aid, "program": code, "sprint_id": sid})
         return {
@@ -424,6 +445,9 @@ class ControlPlane:
                     decision=dec, reviewer=reviewer.strip(), note=effective_note,
                 )
                 rec["status"] = "approved" if dec == "approve" else "rejected"
+            elif kind == "pillar_signoff":
+                result = self._execute_pillar_signoff(rec, decision=dec, reviewer=reviewer.strip(), note=effective_note)
+                rec["status"] = "approved" if dec == "approve" else "rejected"
             else:
                 raise RailViolation("unknown_approval_kind", f"Unknown approval kind: {kind}")
 
@@ -449,6 +473,17 @@ class ControlPlane:
             stories = self._check_sprint_lint(sid)
             if self._story_set_digest(stories) != rec["story_set_sha256"]:
                 raise RailViolation("story_set_changed", "Sprint stories changed since approval was requested; re-review required.")
+            pillar_status = self._evaluate_pillar_status(code, prog, strict=True)
+            if pillar_status["required"]:
+                if not pillar_status["all_approved"]:
+                    raise RailViolation(
+                        "missing_pillar_approvals",
+                        f"Whole-App pillar sign-off is missing or stale: {', '.join(pillar_status['missing_or_stale'])}.",
+                    )
+                pinned_pillars = rec.get("pillar_digests")
+                live_pillars = {pk: info["current_digest"] for pk, info in pillar_status["pillars"].items()}
+                if not isinstance(pinned_pillars, dict) or pinned_pillars != live_pillars:
+                    raise RailViolation("pillar_approvals_changed", "Whole-App blueprint/functionality/architecture changed since sprint approval was requested.")
             self.agile_human.rpc("sign_approval", program_code=code, artifact_kind="sprint", artifact_id=sid, outcome="approved", verbatim_quote=note[:300])
             self.agile_human.rpc("start_sprint", sprint_id=sid)
             prog["phase"] = PHASE_RUNNING
@@ -714,3 +749,176 @@ class ControlPlane:
             {"event": "record_blueprint", "program": code, "job_id": jid, "html": ver_html_name, "version": ver, "sha256": html_sha[:16]},
         )
         return self.get_program_state(code)
+
+    def _compute_pillar_digests(self, code: str, prog: dict[str, Any]) -> dict[str, str]:
+        bp_html = str(prog.get("blueprint_html") or "")
+        if not bp_html or not self.gallery.exists_regular(bp_html):
+            raise RailViolation("missing_blueprint_html", "Run Whole-App Blueprint before requesting 3-pillar sign-off.")
+        live_bp_sha = self.gallery.sha256_of(bp_html)
+        recorded_bp_sha = str(prog.get("blueprint_sha256") or "")
+        if recorded_bp_sha and live_bp_sha != recorded_bp_sha:
+            raise RailViolation("blueprint_html_tampered", f"Live Blueprint {bp_html} digest does not match recorded SHA-256.")
+        visions_raw = self.agile.rpc("list_visions", program_code=code) or []
+        mvps_raw = self.agile.rpc("list_mvps", program_code=code) or []
+        visions = sorted(
+            [
+                {"id": str(v.get("id") or ""), "version": v.get("version"), "title": str(v.get("title") or "")}
+                for v in visions_raw if isinstance(v, dict)
+            ],
+            key=lambda x: (str(x["id"]), str(x["version"])),
+        )
+        mvps = sorted(
+            [
+                {"id": str(m.get("id") or ""), "title": str(m.get("title") or ""), "goal": str(m.get("goal") or "")}
+                for m in mvps_raw if isinstance(m, dict)
+            ],
+            key=lambda x: (str(x["id"]), str(x["title"])),
+        )
+        bp_ver = prog.get("blueprint_version")
+        return {
+            "functionality": canonical_sha256({"program": code, "visions": visions, "mvps": mvps, "blueprint_version": bp_ver}),
+            "gui": live_bp_sha,
+            "architecture": canonical_sha256({"program": code, "repo_slug": str(prog.get("repo_slug") or ""), "blueprint_version": bp_ver, "blueprint_sha256": live_bp_sha}),
+        }
+
+    def _evaluate_pillar_status(self, code: str, prog: dict[str, Any], *, strict: bool) -> dict[str, Any]:
+        bp_html = str(prog.get("blueprint_html") or "")
+        if not bp_html:
+            return {"required": False, "all_approved": True, "missing_or_stale": [], "pillars": {}}
+        try:
+            current = self._compute_pillar_digests(code, prog)
+        except Exception as exc:  # noqa: BLE001
+            if strict:
+                if isinstance(exc, RailViolation):
+                    raise
+                raise RailViolation("pillar_digest_unavailable", f"Failed to verify pillar digests: {type(exc).__name__}") from exc
+            return {
+                "required": True,
+                "all_approved": False,
+                "missing_or_stale": list(APPROVAL_PILLARS),
+                "pillars": {p: {"status": "error", "error": type(exc).__name__} for p in APPROVAL_PILLARS},
+            }
+        saved_map = prog.get("pillar_approvals")
+        saved = saved_map if isinstance(saved_map, dict) else {}
+        pillars_out: dict[str, dict[str, Any]] = {}
+        missing_or_stale: list[str] = []
+        for p in APPROVAL_PILLARS:
+            rec = saved.get(p) if isinstance(saved.get(p), dict) else None
+            cur_d = current[p]
+            if rec is None:
+                st = "pending"
+            elif rec.get("decision") == "reject":
+                st = "rejected"
+            elif rec.get("decision") == "approve" and str(rec.get("digest") or "") == cur_d:
+                st = "approved"
+            else:
+                st = "stale"
+            if st != "approved":
+                missing_or_stale.append(p)
+            pillars_out[p] = {
+                "status": st,
+                "current_digest": cur_d,
+                "approved_digest": str(rec.get("digest") or "") if rec else "",
+                "reviewer": str(rec.get("reviewer") or "") if rec else "",
+                "resolved_at": str(rec.get("resolved_at") or "") if rec else "",
+                "blueprint_version": rec.get("blueprint_version") if rec else None,
+            }
+        return {
+            "required": True,
+            "all_approved": len(missing_or_stale) == 0,
+            "missing_or_stale": missing_or_stale,
+            "pillars": pillars_out,
+        }
+
+    def request_pillar_approval(
+        self,
+        *,
+        program: str,
+        pillars: list[str] | None = None,
+        summary: str = "",
+    ) -> dict[str, Any]:
+        """Create a pinned human confirmation request for functionality, gui, and/or architecture sign-off."""
+        code = validate_program_code(program)
+        target_pillars = validate_pillars(pillars)
+        prog = self._require_program(code)
+        self._assert_phase(prog, PILLAR_SIGNOFF_PHASES, "request_pillar_approval")
+        digests = self._compute_pillar_digests(code, prog)
+        pinned = {p: digests[p] for p in target_pillars}
+        bp_html = str(prog["blueprint_html"])
+        bp_url = self.gallery.url_for(bp_html)
+        bp_ver = prog.get("blueprint_version")
+        rec = self.approvals.create({
+            "kind": "pillar_signoff",
+            "program": code,
+            "sprint_id": str(prog.get("current_sprint_id") or ""),
+            "pillars": list(target_pillars),
+            "pillar_digests": pinned,
+            "blueprint_html": bp_html,
+            "blueprint_url": bp_url,
+            "blueprint_version": bp_ver,
+            "blueprint_sha256": digests["gui"],
+            "summary": summary.strip()[:300] or f"Approve {', '.join(target_pillars)} for {code} (Blueprint v{bp_ver})",
+        })
+        aid = str(rec["approval_id"])
+        append_audit_jsonl(
+            self.audit_path,
+            {"event": "request_pillar_approval", "approval_id": aid, "program": code, "pillars": list(target_pillars), "blueprint_version": bp_ver},
+        )
+        return {
+            "ok": True,
+            "approval_id": aid,
+            "kind": "pillar_signoff",
+            "status": "pending_human_confirmation",
+            "pillars": list(target_pillars),
+            "pillar_digests": pinned,
+            "blueprint_url": bp_url,
+            "confirm_url": f"{self.gallery.gallery_base_url}/confirm/{aid}",
+            "expires_at": rec["expires_at"],
+            "human_command": f"sudo sov-control-approve {aid} --decision approve --note 'Approved functionality, GUI, and architecture'",
+        }
+
+    def _execute_pillar_signoff(self, rec: dict[str, Any], *, decision: str, reviewer: str, note: str) -> dict[str, Any]:
+        code = str(rec["program"])
+        target_pillars = validate_pillars(rec.get("pillars"))
+        pinned = rec.get("pillar_digests")
+        if not isinstance(pinned, dict):
+            raise RailViolation("corrupt_pillar_approval", "Approval record missing pillar_digests.")
+        p = self._prog_path(code)
+        with file_lock(p):
+            prog = self._require_program(code)
+            self._assert_phase(prog, PILLAR_SIGNOFF_PHASES, "confirm_pillar_signoff")
+            live = self._compute_pillar_digests(code, prog)
+            for pillar in target_pillars:
+                if str(pinned.get(pillar) or "") != live[pillar]:
+                    raise RailViolation(
+                        "pillar_digest_drifted",
+                        f"Pillar {pillar!r} artifact changed since approval was requested; re-request approval.",
+                    )
+            approvals_map = prog.get("pillar_approvals")
+            if not isinstance(approvals_map, dict):
+                approvals_map = {}
+            now = now_utc()
+            for pillar in target_pillars:
+                approvals_map[pillar] = {
+                    "decision": decision,
+                    "digest": live[pillar],
+                    "reviewer": reviewer,
+                    "note": note[:300],
+                    "resolved_at": now,
+                    "approval_id": str(rec["approval_id"]),
+                    "blueprint_version": prog.get("blueprint_version"),
+                }
+            prog["pillar_approvals"] = approvals_map
+            prog["updated_at"] = now
+            atomic_write_json(p, prog)
+        state = self.get_program_state(code)
+        return {
+            "ok": True,
+            "approval_id": str(rec["approval_id"]),
+            "kind": "pillar_signoff",
+            "decision": decision,
+            "program": code,
+            "pillars": list(target_pillars),
+            "pillar_approvals": state["pillar_approvals"],
+            "all_pillars_approved": state["all_pillars_approved"],
+        }

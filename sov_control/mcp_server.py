@@ -18,6 +18,7 @@ from .clients import BundleGallery
 from .jobs import JobManager
 from .models import (
     ALLOWED_BLUEPRINT_FAMILIES,
+    APPROVAL_PILLARS,
     DEFAULT_BLUEPRINT_FAMILY,
     DEFAULT_BLUEPRINT_MODEL,
     MAX_BLUEPRINT_FEEDBACK_CHARS,
@@ -39,6 +40,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     {"name": "lock_vision", "description": "Transition VISION_NEGOTIATION -> CHUNGUS_READY after verifying Vision + MVP exist in sov-agile.", "inputSchema": {"type": "object", "required": ["program", "note"], "properties": {"program": {"type": "string"}, "note": {"type": "string"}}}},
     {"name": "run_chungus", "description": "Launch async Big Chungus pipeline (valid sequences always include audit, with optional trailing blueprint; max 1 active job per program).", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}, "stages": {"type": "array", "items": {"type": "string"}}}}},
     {"name": "run_blueprint", "description": "Launch async Whole-App Visual Blueprint synthesis/revision via top model in sov-agent (validates 100% epic coverage + renders Desktop/Phone HTML5 Blueprint + Playwright self-checks).", "inputSchema": {"type": "object", "required": ["program"], "additionalProperties": False, "properties": {"program": {"type": "string"}, "human_feedback": {"type": "string", "maxLength": MAX_BLUEPRINT_FEEDBACK_CHARS}, "select_family": {"type": "string", "enum": sorted(ALLOWED_BLUEPRINT_FAMILIES)}, "select_model": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$", "maxLength": 64}}}},
+    {"name": "request_pillar_approval", "description": "Create a human confirmation request pinning Functionality (visions+MVPs), GUI (Whole-App Blueprint HTML), and/or Architecture digests; all 3 pillars must be approved before sprint start when a Blueprint exists.", "inputSchema": {"type": "object", "required": ["program"], "additionalProperties": False, "properties": {"program": {"type": "string"}, "pillars": {"type": "array", "items": {"type": "string", "enum": list(APPROVAL_PILLARS)}, "minItems": 1}, "summary": {"type": "string", "maxLength": 300}}}},
     {"name": "get_job", "description": "Inspect status and results of an async factory job (run_chungus, run_blueprint, or submit_sprint_review).", "inputSchema": {"type": "object", "required": ["job_id"], "properties": {"job_id": {"type": "string"}}}},
     {"name": "generate_pre_sprint_preview", "description": "Generate Living Oracle v1 + Pre-Sprint HTML5 Explainer for a planned sprint (valid in PRE_SPRINT_REVIEW or BACKLOG_REEVAL_DONE).", "inputSchema": {"type": "object", "required": ["program", "sprint_id", "seed"], "properties": {"program": {"type": "string"}, "sprint_id": {"type": "string"}, "seed": {"type": "object"}}}},
     {"name": "request_sprint_approval", "description": "Validate all sprint-start rails and create a human-only confirmation request pinning HTML/contract/story digests.", "inputSchema": {"type": "object", "required": ["program", "sprint_id"], "properties": {"program": {"type": "string"}, "sprint_id": {"type": "string"}, "summary": {"type": "string"}}}},
@@ -47,7 +49,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     {"name": "request_oracle_resolution", "description": "Create a human-only confirmation request to approve or reject a NEEDS SIGN-OFF Living Oracle amendment.", "inputSchema": {"type": "object", "required": ["program", "amendment_id", "proposed_decision", "rationale"], "properties": {"program": {"type": "string"}, "amendment_id": {"type": "string"}, "proposed_decision": {"type": "string", "enum": ["approve", "reject"]}, "rationale": {"type": "string"}}}},
     {"name": "build_after_action", "description": "Run live 0-token Living Oracle evaluate + render After-Action HTML5 Report URL (transitions to AFTER_ACTION_REVIEW when all stories verified).", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}, "evidence_json_path": {"type": "string"}, "finalize": {"type": "boolean"}}}},
     {"name": "submit_sprint_review", "description": "Launch async Stage 8 spec & backlog re-evaluation (blocked unless After-Action exists and 0 NEEDS SIGN-OFF Oracle amendments remain).", "inputSchema": {"type": "object", "required": ["program", "human_feedback"], "properties": {"program": {"type": "string"}, "human_feedback": {"type": "string"}, "reeval_specs": {"type": "boolean"}}}},
-    {"name": "confirm_approval", "description": "Confirm or reject a pending sprint_start or oracle_resolution approval_id with the user's verbatim approval note (human scope, or cockpit when --allow-cockpit-confirm is enabled).", "inputSchema": {"type": "object", "required": ["approval_id", "decision", "reviewer", "note"], "properties": {"approval_id": {"type": "string"}, "decision": {"type": "string", "enum": ["approve", "reject"]}, "reviewer": {"type": "string"}, "note": {"type": "string"}}}},
+    {"name": "confirm_approval", "description": "Confirm or reject a pending sprint_start, pillar_signoff, or oracle_resolution approval_id with the user's verbatim approval note (human scope, or cockpit when --allow-cockpit-confirm is enabled).", "inputSchema": {"type": "object", "required": ["approval_id", "decision", "reviewer", "note"], "properties": {"approval_id": {"type": "string"}, "decision": {"type": "string", "enum": ["approve", "reject"]}, "reviewer": {"type": "string"}, "note": {"type": "string"}}}},
 ]
 
 COCKPIT_CONFIRM_TOOLS = frozenset({"confirm_approval", "resume_paused_sprint"})
@@ -152,6 +154,25 @@ def dispatch_tool(
             human_feedback=args["human_feedback"] if isinstance(args.get("human_feedback"), str) else "",
             select_family=args["select_family"] if isinstance(args.get("select_family"), str) else DEFAULT_BLUEPRINT_FAMILY,
             select_model=args["select_model"] if isinstance(args.get("select_model"), str) else DEFAULT_BLUEPRINT_MODEL,
+        )
+    if name == "request_pillar_approval":
+        allowed_p_keys = {"program", "pillars", "summary"}
+        extra_p = sorted(set(args.keys()) - allowed_p_keys)
+        if extra_p:
+            raise RailViolation("unexpected_arguments", f"Unexpected request_pillar_approval arguments: {extra_p}.")
+        if "program" in args and not isinstance(args["program"], str):
+            raise RailViolation("invalid_argument_type", "Argument 'program' must be a string.")
+        if "summary" in args and args["summary"] is not None and not isinstance(args["summary"], str):
+            raise RailViolation("invalid_argument_type", "Argument 'summary' must be a string.")
+        raw_pillars = args.get("pillars")
+        if raw_pillars is not None and not isinstance(raw_pillars, list):
+            raise RailViolation("invalid_argument_type", "Argument 'pillars' must be a list of pillar names.")
+        prog_val = args.get("program")
+        summary_val = args.get("summary")
+        return control.request_pillar_approval(
+            program=prog_val if isinstance(prog_val, str) else "",
+            pillars=raw_pillars,
+            summary=summary_val if isinstance(summary_val, str) else "",
         )
     if name == "get_job":
         return jobs.get_job(str(args.get("job_id") or ""))
@@ -319,9 +340,19 @@ def _render_gallery_index(control: ControlPlane, gallery: BundleGallery, *, wf_s
             links.append(f'<a class="btn" href="{html.escape(st["bundle_urls"]["after_action"])}">After-Action Report</a>')
         for ap in st.get("pending_approvals") or []:
             links.append(f'<a class="btn warn" href="{html.escape(ap["confirm_url"])}">Inspect Pending Approval: {html.escape(ap["kind"])}</a>')
+        pillar_badges = ""
+        if st.get("pillar_approval_required") and isinstance(st.get("pillar_approvals"), dict):
+            b_items = []
+            for pkey in APPROVAL_PILLARS:
+                pinfo = st["pillar_approvals"].get(pkey) or {}
+                pst = str(pinfo.get("status") or "pending")
+                cls = "ok" if pst == "approved" else ("bad" if pst in ("rejected", "error") else "warn")
+                b_items.append(f'<span class="pill {cls}">{html.escape(pkey.title())}: {html.escape(pst)}</span>')
+            pillar_badges = f'<div class="row" style="margin-top:8px">{"".join(b_items)}</div>'
         prog_cards.append(
             f'<div class="card"><h3>{html.escape(st["program"])} <span class="pill">{html.escape(st["phase"])}</span></h3>'
             f'<p class="muted">Repo: {html.escape(str(st.get("repo_slug") or "-"))} · Sprint: {html.escape(str(st.get("current_sprint_id") or "-"))}</p>'
+            f'{pillar_badges}'
             f'<div class="row">{"".join(links) or "<span class=muted>No HTML5 bundles yet</span>"}</div></div>'
         )
     bundle_rows = "".join(
@@ -346,6 +377,7 @@ def _render_gallery_index(control: ControlPlane, gallery: BundleGallery, *, wf_s
         "<style>body{font-family:Inter,system-ui,sans-serif;background:#0f1117;color:#e8ecf5;margin:0;padding:28px}"
         ".wrap{max-width:980px;margin:0 auto}.card{background:#171b24;border:1px solid #2c3447;border-radius:12px;padding:18px;margin-bottom:16px}"
         ".pill{background:#1f2533;border:1px solid #3c4863;color:#7aa2ff;border-radius:999px;padding:3px 10px;font-size:12px;margin-left:8px}"
+        ".pill.ok{color:#34d399;border-color:#34d399;background:#102920;margin-left:0}.pill.warn{color:#fbbf24;border-color:#fbbf24;background:#2f2410;margin-left:0}.pill.bad{color:#f87171;border-color:#f87171;background:#331515;margin-left:0}"
         ".row{display:flex;flex-wrap:wrap;gap:10px;margin-top:10px}.btn{background:#24304a;color:#e8ecf5;text-decoration:none;padding:8px 13px;border-radius:8px;font-size:13px;font-weight:600}"
         ".btn.warn{background:#523b12;color:#fbbf24;border:1px solid #fbbf24}.muted{color:#98a2b8;font-size:13px}"
         "table{width:100%;border-collapse:collapse;background:#171b24;border:1px solid #2c3447;border-radius:10px}td,th{padding:10px 12px;border-bottom:1px solid #2c3447;text-align:left}a{color:#7aa2ff}</style></head>"
@@ -372,8 +404,17 @@ def _render_approval_inspection_page(rec: dict[str, Any]) -> str:
         facts.append(("Contract SHA-256", str(rec["oracle_contract_sha256"])[:16]))
     if rec.get("story_set_sha256"):
         facts.append(("Story Set SHA-256", str(rec["story_set_sha256"])[:16]))
+    if rec.get("blueprint_version") is not None:
+        facts.append(("Blueprint Version", f"v{rec.get('blueprint_version')}"))
+    if isinstance(rec.get("pillars"), list):
+        facts.append(("Pillars", ", ".join(str(p) for p in rec["pillars"])))
+    if isinstance(rec.get("pillar_digests"), dict):
+        for pk, pv in rec["pillar_digests"].items():
+            facts.append((f"Pillar {str(pk).title()} SHA-256", str(pv)[:16]))
     rows = "".join(f"<tr><th>{html.escape(k)}</th><td><code>{html.escape(str(v))}</code></td></tr>" for k, v in facts)
     extra = ""
+    if rec.get("blueprint_url"):
+        extra += f"<p><a href='{html.escape(str(rec['blueprint_url']))}' target='_blank'>Open Pinned Whole-App Visual Blueprint &rarr;</a></p>"
     if rec.get("pre_sprint_url"):
         extra += f"<p><a href='{html.escape(str(rec['pre_sprint_url']))}' target='_blank'>Open Pinned Pre-Sprint HTML5 Explainer &rarr;</a></p>"
     if rec.get("amendment"):
