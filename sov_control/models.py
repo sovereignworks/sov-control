@@ -25,11 +25,11 @@ PHASE_REEVAL_DONE = "BACKLOG_REEVAL_DONE"
 PHASE_ALLOWED_ACTIONS: dict[str, tuple[str, ...]] = {
     PHASE_INIT: ("register_program", "sync_program_state"),
     PHASE_VISION: ("lock_vision",),
-    PHASE_CHUNGUS: ("run_chungus", "run_blueprint"),
-    PHASE_PRE_SPRINT: ("run_blueprint", "generate_pre_sprint_preview", "request_sprint_approval"),
+    PHASE_CHUNGUS: ("run_chungus", "run_blueprint", "request_pillar_approval"),
+    PHASE_PRE_SPRINT: ("run_blueprint", "request_pillar_approval", "generate_pre_sprint_preview", "request_sprint_approval"),
     PHASE_RUNNING: ("get_sprint_status", "resume_paused_sprint", "request_oracle_resolution", "build_after_action"),
-    PHASE_AFTER_ACTION: ("run_blueprint", "request_oracle_resolution", "build_after_action", "submit_sprint_review"),
-    PHASE_REEVAL_DONE: ("run_blueprint", "generate_pre_sprint_preview"),
+    PHASE_AFTER_ACTION: ("run_blueprint", "request_pillar_approval", "request_oracle_resolution", "build_after_action", "submit_sprint_review"),
+    PHASE_REEVAL_DONE: ("run_blueprint", "request_pillar_approval", "generate_pre_sprint_preview"),
 }
 
 BLUEPRINT_ALLOWED_PHASES: tuple[str, ...] = (
@@ -38,6 +38,8 @@ BLUEPRINT_ALLOWED_PHASES: tuple[str, ...] = (
     PHASE_AFTER_ACTION,
     PHASE_REEVAL_DONE,
 )
+APPROVAL_PILLARS: tuple[str, ...] = ("functionality", "gui", "architecture")
+PILLAR_SIGNOFF_PHASES: tuple[str, ...] = BLUEPRINT_ALLOWED_PHASES
 DEFAULT_BLUEPRINT_FAMILY = "google"
 DEFAULT_BLUEPRINT_MODEL = "gemini-4-neon-high"
 ALLOWED_BLUEPRINT_FAMILIES: frozenset[str] = frozenset({"google", "anthropic", "openai", "xai", "meta"})
@@ -59,6 +61,7 @@ _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _LOOP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 _BLUEPRINT_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _DSN_CRED_RE = re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)")
 
 
@@ -173,6 +176,30 @@ def validate_blueprint_feedback(feedback: str) -> str:
             f"Blueprint human_feedback exceeds max length of {MAX_BLUEPRINT_FEEDBACK_CHARS} characters.",
         )
     return cleaned
+
+
+def validate_pillars(pillars: Any, *, allow_none: bool = True) -> tuple[str, ...]:
+    if pillars is None:
+        if allow_none:
+            return APPROVAL_PILLARS
+        raise RailViolation("invalid_pillars", f"pillars must be an explicit non-empty list drawn from {list(APPROVAL_PILLARS)}.")
+    if not isinstance(pillars, (list, tuple)) or not pillars:
+        raise RailViolation("invalid_pillars", f"pillars must be a non-empty list drawn from {list(APPROVAL_PILLARS)}.")
+    chosen: set[str] = set()
+    for item in pillars:
+        if not isinstance(item, str):
+            raise RailViolation("invalid_pillars", f"Each pillar must be a string drawn from {list(APPROVAL_PILLARS)}.")
+        cleaned = item.strip().lower()
+        if cleaned not in APPROVAL_PILLARS:
+            raise RailViolation("invalid_pillars", f"Unknown pillar {item!r}; allowed: {list(APPROVAL_PILLARS)}.")
+        if cleaned in chosen:
+            raise RailViolation("invalid_pillars", f"Duplicate pillar {cleaned!r} in pillars list.")
+        chosen.add(cleaned)
+    return tuple(p for p in APPROVAL_PILLARS if p in chosen)
+
+
+def is_sha256_hex(val: Any) -> bool:
+    return isinstance(val, str) and bool(_SHA256_HEX_RE.match(val))
 
 
 def require_positive_int(val: Any, label: str) -> int:
