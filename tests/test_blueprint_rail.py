@@ -351,18 +351,37 @@ class TestBlueprintRail(unittest.TestCase):
             self.assertEqual(rec_nohtml["status"], "failed")
             self.assertIn("not found", rec_nohtml["error"])
 
-            # Idempotent record_blueprint retry with same job_id succeeds; non-monotonic version with new job_id raises
+            # Idempotent record_blueprint retry with same job_id succeeds; version mismatch / JSON version mismatch raise
             tgt = ctrl.prepare_blueprint_target(program="CODEX", job_id="job_idem_1")
             _write_staged_bp({"html_out": tgt["staged_html"], "blueprint_json_out": tgt["staged_json"]}, html_text="<html>v2</html>", version=2)
-            ctrl.record_blueprint(program="CODEX", job_id="job_idem_1", staged_html=tgt["staged_html"], staged_json=tgt["staged_json"], version=2)
+            ctrl.record_blueprint(
+                program="CODEX", job_id="job_idem_1", staged_html=tgt["staged_html"],
+                staged_json=tgt["staged_json"], version=2, expected_version=2,
+            )
             # Retry same job_id after staging dir deleted -> idempotent no-op
-            st_idem = ctrl.record_blueprint(program="CODEX", job_id="job_idem_1", staged_html=tgt["staged_html"], staged_json=tgt["staged_json"], version=2)
+            st_idem = ctrl.record_blueprint(
+                program="CODEX", job_id="job_idem_1", staged_html=tgt["staged_html"],
+                staged_json=tgt["staged_json"], version=2, expected_version=2,
+            )
             self.assertEqual(st_idem["blueprint_version"], 2)
-            # Non-monotonic version with new job_id fails loudly
+            # Child returning spoofed version 9999 != allocated target_version 3 fails loudly
             tgt_bad = ctrl.prepare_blueprint_target(program="CODEX", job_id="job_nonmono")
+            _write_staged_bp({"html_out": tgt_bad["staged_html"], "blueprint_json_out": tgt_bad["staged_json"]}, html_text="<html>v9999</html>", version=9999)
             with self.assertRaises(RailViolation) as ctx_nm:
-                ctrl.record_blueprint(program="CODEX", job_id="job_nonmono", staged_html=tgt_bad["staged_html"], staged_json=tgt_bad["staged_json"], version=2)
-            self.assertEqual(ctx_nm.exception.code, "non_monotonic_blueprint_version")
+                ctrl.record_blueprint(
+                    program="CODEX", job_id="job_nonmono", staged_html=tgt_bad["staged_html"],
+                    staged_json=tgt_bad["staged_json"], version=9999, expected_version=3,
+                )
+            self.assertEqual(ctx_nm.exception.code, "blueprint_version_mismatch")
+            # Staged JSON version disagreeing with allocated version fails loudly
+            tgt_jmis = ctrl.prepare_blueprint_target(program="CODEX", job_id="job_jmis")
+            _write_staged_bp({"html_out": tgt_jmis["staged_html"], "blueprint_json_out": tgt_jmis["staged_json"]}, html_text="<html>v3</html>", version=99)
+            with self.assertRaises(RailViolation) as ctx_jm:
+                ctrl.record_blueprint(
+                    program="CODEX", job_id="job_jmis", staged_html=tgt_jmis["staged_html"],
+                    staged_json=tgt_jmis["staged_json"], version=3, expected_version=3,
+                )
+            self.assertEqual(ctx_jm.exception.code, "blueprint_json_version_mismatch")
 
             # Validation errors: invalid family, invalid model (leading dash), oversized feedback, MCP extra keys/non-string
             with self.assertRaises(RailViolation) as ctx_fam:
@@ -420,7 +439,10 @@ class TestBlueprintRail(unittest.TestCase):
                 jobs.start_blueprint(program="CODEX")
             self.assertEqual(ctx_ph.exception.code, "invalid_phase_transition")
             with self.assertRaises(RailViolation) as ctx_rec_ph:
-                ctrl.record_blueprint(program="CODEX", job_id="job_nonmono", staged_html=tgt_bad["staged_html"], staged_json=tgt_bad["staged_json"], version=4)
+                ctrl.record_blueprint(
+                    program="CODEX", job_id="job_nonmono", staged_html=tgt_bad["staged_html"],
+                    staged_json=tgt_bad["staged_json"], version=4, expected_version=4,
+                )
             self.assertEqual(ctx_rec_ph.exception.code, "invalid_phase_transition")
 
     def test_dbos_backend_blueprint_workflow_in_zero_dep_ci(self) -> None:
@@ -492,6 +514,13 @@ class TestBlueprintRail(unittest.TestCase):
                     rec2 = jobs.get_job(j2["job_id"])
                     self.assertEqual(rec2["status"], "failed")
                     self.assertEqual(rec2["error"], "blueprint_result_missing_version")
+                    self.assertEqual(ctrl.get_program_state("CODEX")["blueprint_version"], 1)
+
+                    # Empty DBOS.workflow_id fails loudly without publishing (no constant-id fallback!)
+                    fake_dbos.workflow_id = ""
+                    bad_wf_out = be._workflows["blueprint"]("CODEX", "the-infinite-codex", "", "google", "gemini-4-neon-high")
+                    self.assertEqual(bad_wf_out["status"], "failed")
+                    self.assertIn("workflow_id", bad_wf_out["error"])
                     self.assertEqual(ctrl.get_program_state("CODEX")["blueprint_version"], 1)
 
                     # Phase changed mid-flight (to SPRINT_RUNNING) blocks record_blueprint_step & preserves v1!

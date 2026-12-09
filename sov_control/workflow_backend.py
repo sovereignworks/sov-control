@@ -150,6 +150,7 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
         staged_html: str,
         staged_json: str,
         version: int,
+        expected_version: int,
     ) -> dict[str, Any]:
         return _require_backend().control.record_blueprint(
             program=program,
@@ -157,6 +158,7 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
             staged_html=staged_html,
             staged_json=staged_json,
             version=version,
+            expected_version=expected_version,
         )
 
     @dbos_cls.step(name="sov_control_audit_job_finish")
@@ -174,12 +176,18 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
             if type(audit_exc).__module__.startswith("dbos"):
                 raise
 
+    def _require_workflow_id() -> str:
+        raw = getattr(dbos_cls, "workflow_id", None)
+        if not isinstance(raw, str) or not raw.strip():
+            raise RailViolation("workflow_id_unavailable", "DBOS workflow_id is missing or empty.")
+        return validate_identifier(raw.strip(), "job_id")
+
     @dbos_cls.workflow(name="sov_control_chungus_workflow")
     def chungus_workflow(program: str, repo_slug: str, stages: list[str]) -> dict[str, Any]:
         meta = {"stages": list(stages)}
         results: list[dict[str, Any]] = []
-        wf_id = str(getattr(dbos_cls, "workflow_id", "") or f"chungus_{program}")
         try:
+            wf_id = _require_workflow_id() if "blueprint" in stages else ""
             if not check_phase_step(program, PHASE_CHUNGUS):
                 audit_job_finish_step(program, "chungus", "failed", "phase_changed_before_execution")
                 return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": [], "error": "phase_changed_before_execution"}
@@ -212,7 +220,14 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
                     except RailViolation:
                         audit_job_finish_step(program, "chungus", "failed", "blueprint_result_missing_version")
                         return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": results, "error": "blueprint_result_missing_version"}
-                    record_blueprint_step(program, wf_id, str(bp_target["staged_html"]), str(bp_target["staged_json"]), ver)
+                    record_blueprint_step(
+                        program,
+                        wf_id,
+                        str(bp_target["staged_html"]),
+                        str(bp_target["staged_json"]),
+                        ver,
+                        int(bp_target["target_version"]),
+                    )
             planned_sid = find_planned_sprint_step(program, "")
             if not planned_sid:
                 audit_job_finish_step(program, "chungus", "failed", "no_planned_sprint_after_audit")
@@ -283,8 +298,8 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
     ) -> dict[str, Any]:
         meta = {"select_family": select_family, "select_model": select_model}
         results: list[dict[str, Any]] = []
-        wf_id = str(getattr(dbos_cls, "workflow_id", "") or f"blueprint_{program}")
         try:
+            wf_id = _require_workflow_id()
             if not check_blueprint_phase_step(program):
                 audit_job_finish_step(program, "blueprint", "failed", "phase_changed_before_execution")
                 return {"status": "failed", "program": program, "kind": "blueprint", "meta": meta, "results": [], "error": "phase_changed_before_execution"}
@@ -314,7 +329,14 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
             except RailViolation:
                 audit_job_finish_step(program, "blueprint", "failed", "blueprint_result_missing_version")
                 return {"status": "failed", "program": program, "kind": "blueprint", "meta": meta, "results": results, "error": "blueprint_result_missing_version"}
-            record_blueprint_step(program, wf_id, str(bp_target["staged_html"]), str(bp_target["staged_json"]), version)
+            record_blueprint_step(
+                program,
+                wf_id,
+                str(bp_target["staged_html"]),
+                str(bp_target["staged_json"]),
+                version,
+                int(bp_target["target_version"]),
+            )
             audit_job_finish_step(program, "blueprint", "succeeded", "")
             dbos_cls.set_event("progress", {"program": program, "kind": "blueprint", "stage": "completed", "version": version})
             return {"status": "succeeded", "program": program, "kind": "blueprint", "meta": meta, "version": version, "results": results, "error": ""}

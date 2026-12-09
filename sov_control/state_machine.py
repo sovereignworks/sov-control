@@ -649,11 +649,13 @@ class ControlPlane:
         staged_html: Path | str,
         staged_json: Path | str,
         version: int,
+        expected_version: int,
     ) -> dict[str, Any]:
         """Atomically validate and publish staged Blueprint artifacts into gallery and blueprints_dir."""
         code = validate_program_code(program)
         jid = validate_identifier(job_id, "job_id")
         ver = require_positive_int(version, "blueprint_version")
+        exp_ver = require_positive_int(expected_version, "expected_blueprint_version")
         p = self._prog_path(code)
         paths = self.blueprint_paths(code, job_id=jid)
         staging_root = paths["staging_dir"]
@@ -668,10 +670,10 @@ class ControlPlane:
             self._assert_phase(prog, BLUEPRINT_ALLOWED_PHASES, "record_blueprint")
             raw_prev = prog.get("blueprint_version")
             prev_ver = raw_prev if (isinstance(raw_prev, int) and not isinstance(raw_prev, bool) and raw_prev >= 1) else 0
-            if ver <= prev_ver:
+            if ver != exp_ver or exp_ver != prev_ver + 1:
                 raise RailViolation(
-                    "non_monotonic_blueprint_version",
-                    f"Blueprint version {ver} must be greater than existing version {prev_ver}.",
+                    "blueprint_version_mismatch",
+                    f"Blueprint version {ver} must match allocated version {exp_ver} (expected {prev_ver + 1}).",
                 )
             if html_src.is_symlink() or not html_src.is_file():
                 raise RailViolation("missing_blueprint_html", f"Staged blueprint HTML not found: {html_src.name}.")
@@ -686,6 +688,12 @@ class ControlPlane:
                 raise RailViolation("corrupt_blueprint_json", "Staged blueprint JSON is malformed.") from exc
             if not isinstance(parsed_json, dict):
                 raise RailViolation("corrupt_blueprint_json", "Staged blueprint JSON must be an object.")
+            json_ver = parsed_json.get("version")
+            if isinstance(json_ver, bool) or json_ver != ver:
+                raise RailViolation(
+                    "blueprint_json_version_mismatch",
+                    f"Staged blueprint JSON version {json_ver!r} does not match allocated version {ver}.",
+                )
             ver_html_name = validate_bundle_name(f"{code.lower()}-blueprint-v{ver}.html")
             alias_html_name = validate_bundle_name(f"{code.lower()}-blueprint.html")
             ver_html_dest = self.gallery.bundles_dir / ver_html_name

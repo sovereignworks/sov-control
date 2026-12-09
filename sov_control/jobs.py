@@ -275,6 +275,7 @@ class JobManager:
                             staged_html=bp_target["staged_html"],
                             staged_json=bp_target["staged_json"],
                             version=ver,
+                            expected_version=int(bp_target["target_version"]),
                         )
                 sprints = self.control.agile.rpc("list_sprints", program_code=code) or []
                 planned = sorted(
@@ -404,6 +405,7 @@ class JobManager:
                     staged_html=bp_target["staged_html"],
                     staged_json=bp_target["staged_json"],
                     version=ver,
+                    expected_version=int(bp_target["target_version"]),
                 )
                 self._finish_job(code, job_id, status="succeeded", results=results)
             except Exception as exc:  # noqa: BLE001
