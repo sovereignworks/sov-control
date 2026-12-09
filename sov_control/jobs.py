@@ -27,24 +27,45 @@ StageRunner = Callable[[str, dict[str, Any]], dict[str, Any]]
 
 
 def _default_plan_runner(stage: str, params: dict[str, Any]) -> dict[str, Any]:
-    cmd = [
-        "/usr/bin/python3", "-m", "sov_qa.plan", stage,
-        "--program", params["program"], "--repo", params["repo_slug"],
-        "--agent-token-file", params["agent_token_file"], "--agile-token-file", params["agile_token_file"],
-    ]
-    if params.get("sprint_id"):
-        cmd.extend(["--sprint-id", params["sprint_id"]])
-    if params.get("oracle_contract_path"):
-        cmd.extend(["--oracle-contract", params["oracle_contract_path"]])
-    if params.get("human_feedback"):
-        cmd.extend(["--human-feedback", params["human_feedback"]])
-    env = {**os.environ, "PYTHONPATH": "/opt/sovworks/sov-qa/current"}
+    if stage == "blueprint":
+        py_bin = "/opt/sovworks/workflow-venv/bin/python"
+        cmd = [
+            py_bin, "-m", "sov_workflow.blueprint",
+            "--program", params["program"], "--repo", params["repo_slug"],
+            "--agent-token-file", params["agent_token_file"], "--agile-token-file", params["agile_token_file"],
+            "--blueprint-json-out", params["blueprint_json_out"],
+            "--html-out", params["html_out"],
+            "--select-family", str(params.get("select_family") or "google"),
+            "--select-model", str(params.get("select_model") or "gemini-4-neon-high"),
+        ]
+        if params.get("human_feedback"):
+            cmd.extend(["--human-feedback", str(params["human_feedback"])])
+        env = dict(os.environ)
+    else:
+        cmd = [
+            "/usr/bin/python3", "-m", "sov_qa.plan", stage,
+            "--program", params["program"], "--repo", params["repo_slug"],
+            "--agent-token-file", params["agent_token_file"], "--agile-token-file", params["agile_token_file"],
+        ]
+        if params.get("sprint_id"):
+            cmd.extend(["--sprint-id", params["sprint_id"]])
+        if params.get("oracle_contract_path"):
+            cmd.extend(["--oracle-contract", params["oracle_contract_path"]])
+        if params.get("human_feedback"):
+            cmd.extend(["--human-feedback", params["human_feedback"]])
+        env = {**os.environ, "PYTHONPATH": "/opt/sovworks/sov-qa/current"}
     try:
         proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=1200, check=False)
     except (subprocess.TimeoutExpired, OSError) as exc:
         return {"ok": False, "stage": stage, "error": f"subprocess_error:{exc}"}
     out = proc.stdout.strip()
     if proc.returncode != 0:
+        try:
+            parsed_err = json.loads(out)
+            if isinstance(parsed_err, dict):
+                return {"ok": False, "stage": stage, **parsed_err}
+        except ValueError:
+            pass
         return {"ok": False, "stage": stage, "error": f"exit_{proc.returncode}"}
     try:
         parsed = json.loads(out)
@@ -168,15 +189,24 @@ class JobManager:
         def _worker() -> None:
             results: list[dict[str, Any]] = []
             try:
+                bp_html_name = f"{code.lower()}-blueprint.html"
+                bp_json_path = str(self.control.contracts.oracles_dir.parent / "blueprints" / f"{code.lower()}-blueprint.json")
+                bp_html_path = str(self.control.gallery.bundles_dir / bp_html_name)
                 for st in seq:
-                    res = self.stage_runner(st, {
+                    stage_params: dict[str, Any] = {
                         "program": code, "repo_slug": prog["repo_slug"],
                         "agent_token_file": self.agent_token_file, "agile_token_file": self.agile_token_file,
-                    })
+                    }
+                    if st == "blueprint":
+                        stage_params["blueprint_json_out"] = bp_json_path
+                        stage_params["html_out"] = bp_html_path
+                    res = self.stage_runner(st, stage_params)
                     results.append(res)
                     if not res.get("ok"):
                         self._finish_job(code, job_id, status="failed", results=results, error=f"stage_{st}_failed")
                         return
+                    if st == "blueprint":
+                        self.control.record_blueprint(program=code, blueprint_html=bp_html_name, version=int(res.get("version") or 1))
                 sprints = self.control.agile.rpc("list_sprints", program_code=code) or []
                 planned = sorted(
                     (s for s in sprints if isinstance(s, dict) and str(s.get("status") or "").lower() == "planned"),
@@ -250,3 +280,62 @@ class JobManager:
             raise
         self._launch(code, job_id, _worker)
         return {"ok": True, "job_id": job_id, "program": code, "kind": "sprint_review", "status": "running", "sprint_id": sid}
+
+    def start_blueprint(
+        self,
+        *,
+        program: str,
+        human_feedback: str = "",
+        select_family: str = "google",
+        select_model: str = "gemini-4-neon-high",
+    ) -> dict[str, Any]:
+        code = validate_program_code(program)
+        prog = self.control.assert_ready_for_blueprint(program=code)
+        bp_html_name = f"{code.lower()}-blueprint.html"
+        bp_json_path = str(self.control.contracts.oracles_dir.parent / "blueprints" / f"{code.lower()}-blueprint.json")
+        bp_html_path = str(self.control.gallery.bundles_dir / bp_html_name)
+        if self.workflow_backend is not None:
+            job_id = str(
+                self.workflow_backend.enqueue_blueprint(
+                    program=code,
+                    repo_slug=str(prog["repo_slug"]),
+                    blueprint_json_out=bp_json_path,
+                    html_out=bp_html_path,
+                    blueprint_html_name=bp_html_name,
+                    human_feedback=human_feedback,
+                    select_family=select_family,
+                    select_model=select_model,
+                )
+            )
+            return {
+                "ok": True, "job_id": job_id, "program": code, "kind": "blueprint", "status": "running",
+                "select_family": select_family, "select_model": select_model, "backend": "dbos",
+            }
+        rec = self._reserve_slot(code, "blueprint", {"select_family": select_family, "select_model": select_model})
+        job_id = str(rec["job_id"])
+
+        def _worker() -> None:
+            results: list[dict[str, Any]] = []
+            try:
+                res = self.stage_runner("blueprint", {
+                    "program": code, "repo_slug": prog["repo_slug"],
+                    "agent_token_file": self.agent_token_file, "agile_token_file": self.agile_token_file,
+                    "blueprint_json_out": bp_json_path, "html_out": bp_html_path,
+                    "human_feedback": human_feedback, "select_family": select_family, "select_model": select_model,
+                })
+                results.append(res)
+                if not res.get("ok"):
+                    self._finish_job(code, job_id, status="failed", results=results, error=str(res.get("error") or "blueprint_failed"))
+                    return
+                self.control.record_blueprint(program=code, blueprint_html=bp_html_name, version=int(res.get("version") or 1))
+                self._finish_job(code, job_id, status="succeeded", results=results)
+            except Exception as exc:  # noqa: BLE001
+                self._finish_job(code, job_id, status="failed", results=results, error=str(exc))
+
+        try:
+            append_audit_jsonl(self.control.audit_path, {"event": "start_blueprint", "program": code, "job_id": job_id, "select_model": select_model})
+        except BaseException:
+            self._release_slot(code, job_id)
+            raise
+        self._launch(code, job_id, _worker)
+        return {"ok": True, "job_id": job_id, "program": code, "kind": "blueprint", "status": "running", "select_family": select_family, "select_model": select_model}

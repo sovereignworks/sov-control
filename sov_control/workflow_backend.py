@@ -130,6 +130,12 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
             program=program, expected_sprint_id=expected_sprint_id, next_sprint_id=next_sprint_id,
         )
 
+    @dbos_cls.step(name="sov_control_record_blueprint")
+    def record_blueprint_step(program: str, blueprint_html_name: str, version: int) -> dict[str, Any]:
+        return _require_backend().control.record_blueprint(
+            program=program, blueprint_html=blueprint_html_name, version=version,
+        )
+
     @dbos_cls.step(name="sov_control_audit_job_finish")
     def audit_job_finish_step(program: str, kind: str, status: str, error: str = "") -> None:
         be = _require_backend()
@@ -146,14 +152,22 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
             if not check_phase_step(program, PHASE_CHUNGUS):
                 audit_job_finish_step(program, "chungus", "failed", "phase_changed_before_execution")
                 return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": [], "error": "phase_changed_before_execution"}
+            bp_html_name = f"{program.lower()}-blueprint.html"
             for st in stages:
                 dbos_cls.set_event("progress", {"program": program, "kind": "chungus", "stage": st})
-                res = run_stage_step(st, {"program": program, "repo_slug": repo_slug})
+                params: dict[str, Any] = {"program": program, "repo_slug": repo_slug}
+                if st == "blueprint":
+                    be = _require_backend()
+                    params["blueprint_json_out"] = str(be.control.contracts.oracles_dir.parent / "blueprints" / f"{program.lower()}-blueprint.json")
+                    params["html_out"] = str(be.control.gallery.bundles_dir / bp_html_name)
+                res = run_stage_step(st, params)
                 results.append(res)
                 if not res.get("ok"):
                     err = f"stage_{st}_failed"
                     audit_job_finish_step(program, "chungus", "failed", err)
                     return {"status": "failed", "program": program, "kind": "chungus", "meta": meta, "results": results, "error": err}
+                if st == "blueprint":
+                    record_blueprint_step(program, bp_html_name, int(res.get("version") or 1))
             planned_sid = find_planned_sprint_step(program, "")
             if not planned_sid:
                 audit_job_finish_step(program, "chungus", "failed", "no_planned_sprint_after_audit")
@@ -210,8 +224,51 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
             audit_job_finish_step(program, "sprint_review", "failed", err)
             return {"status": "failed", "program": program, "kind": "sprint_review", "meta": meta, "results": results, "error": err}
 
+    @dbos_cls.workflow(name="sov_control_blueprint_workflow")
+    def blueprint_workflow(
+        program: str,
+        repo_slug: str,
+        blueprint_json_out: str,
+        html_out: str,
+        blueprint_html_name: str,
+        human_feedback: str,
+        select_family: str,
+        select_model: str,
+    ) -> dict[str, Any]:
+        meta = {"select_family": select_family, "select_model": select_model}
+        results: list[dict[str, Any]] = []
+        try:
+            dbos_cls.set_event("progress", {"program": program, "kind": "blueprint", "stage": "blueprint", "model": select_model})
+            res = run_stage_step(
+                "blueprint",
+                {
+                    "program": program,
+                    "repo_slug": repo_slug,
+                    "blueprint_json_out": blueprint_json_out,
+                    "html_out": html_out,
+                    "human_feedback": human_feedback,
+                    "select_family": select_family,
+                    "select_model": select_model,
+                },
+            )
+            results = [res]
+            if not res.get("ok"):
+                err = str(res.get("error") or "blueprint_failed")
+                audit_job_finish_step(program, "blueprint", "failed", err)
+                return {"status": "failed", "program": program, "kind": "blueprint", "meta": meta, "results": results, "error": err}
+            version = int(res.get("version") or 1)
+            record_blueprint_step(program, blueprint_html_name, version)
+            audit_job_finish_step(program, "blueprint", "succeeded", "")
+            dbos_cls.set_event("progress", {"program": program, "kind": "blueprint", "stage": "completed", "version": version})
+            return {"status": "succeeded", "program": program, "kind": "blueprint", "meta": meta, "version": version, "results": results, "error": ""}
+        except Exception as exc:  # noqa: BLE001
+            err = str(_sanitize_value(f"{type(exc).__name__}: {exc}"))[:300]
+            audit_job_finish_step(program, "blueprint", "failed", err)
+            return {"status": "failed", "program": program, "kind": "blueprint", "meta": meta, "results": results, "error": err}
+
     _WORKFLOWS["chungus"] = chungus_workflow
     _WORKFLOWS["sprint_review"] = sprint_review_workflow
+    _WORKFLOWS["blueprint"] = blueprint_workflow
     return _WORKFLOWS
 
 
@@ -334,6 +391,32 @@ class DBOSControlBackend:
             bool(reeval_specs),
         )
 
+    def enqueue_blueprint(
+        self,
+        *,
+        program: str,
+        repo_slug: str,
+        blueprint_json_out: str,
+        html_out: str,
+        blueprint_html_name: str,
+        human_feedback: str,
+        select_family: str,
+        select_model: str,
+    ) -> str:
+        return self._enqueue_exclusive(
+            program,
+            "blueprint",
+            self._workflows["blueprint"],
+            program,
+            repo_slug,
+            blueprint_json_out,
+            html_out,
+            blueprint_html_name,
+            human_feedback,
+            select_family,
+            select_model,
+        )
+
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         jid = validate_identifier(job_id, "job_id")
         wfs = self._dbos.list_workflows(workflow_ids=[jid], load_input=False, load_output=True)
@@ -351,7 +434,9 @@ class DBOSControlBackend:
             }
             for s in steps_raw
         ]
-        kind = str(out_dict.get("kind") or ("sprint_review" if "sprint_review" in str(getattr(wf, "name", "")) else "chungus"))
+        wf_name = str(getattr(wf, "name", ""))
+        default_kind = "blueprint" if "blueprint" in wf_name else ("sprint_review" if "sprint_review" in wf_name else "chungus")
+        kind = str(out_dict.get("kind") or default_kind)
         err_val = out_dict.get("error") or (str(getattr(wf, "error", "")) if getattr(wf, "error", None) else "")
         safe_err = str(_sanitize_value(str(err_val)))[:400] if err_val else ""
         completed_ms = getattr(wf, "completed_at", None)

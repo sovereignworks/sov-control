@@ -152,6 +152,8 @@ class ControlPlane:
             }
         contract_info = self.contracts.read_summary(prog["oracle_contract_path"]) if prog.get("oracle_contract_path") else None
         bundle_urls = {"gallery_index": f"{self.gallery.gallery_base_url}/"}
+        if u := self._safe_bundle_url(str(prog.get("blueprint_html") or "")):
+            bundle_urls["blueprint"] = u
         if u := self._safe_bundle_url(str(prog.get("pre_sprint_html") or "")):
             bundle_urls["pre_sprint"] = u
         if u := self._safe_bundle_url(str(prog.get("after_action_html") or "")):
@@ -160,6 +162,7 @@ class ControlPlane:
         return {
             "ok": True, "registered": True, "program": prog_code, "repo_slug": prog.get("repo_slug"),
             "uat_url": prog.get("uat_url"), "phase": phase, "current_sprint_id": prog.get("current_sprint_id"),
+            "blueprint_version": int(prog.get("blueprint_version") or 0),
             "allowed_next_actions": list(PHASE_ALLOWED_ACTIONS.get(phase, ())), "bundle_urls": bundle_urls,
             "oracle_contract": contract_info, "updated_at": prog.get("updated_at"),
             "pending_oracle_amendments": (contract_info or {}).get("pending_amendments", []),
@@ -568,4 +571,25 @@ class ControlPlane:
             prog["updated_at"] = now_utc()
             atomic_write_json(p, prog)
         append_audit_jsonl(self.audit_path, {"event": "complete_sprint_review", "program": code, "next_sprint_id": next_sprint_id})
+        return self.get_program_state(code)
+
+    def assert_ready_for_blueprint(self, *, program: str) -> dict[str, Any]:
+        code = validate_program_code(program)
+        prog = self._require_program(code)
+        self._assert_phase(prog, (PHASE_CHUNGUS, PHASE_PRE_SPRINT, PHASE_AFTER_ACTION, PHASE_REEVAL_DONE), "run_blueprint")
+        return prog
+
+    def record_blueprint(self, *, program: str, blueprint_html: str, version: int = 1) -> dict[str, Any]:
+        code = validate_program_code(program)
+        safe_html = validate_bundle_name(blueprint_html)
+        if not self.gallery.exists_regular(safe_html):
+            raise RailViolation("missing_blueprint_html", f"Blueprint HTML5 bundle {safe_html} not found in gallery.")
+        p = self._prog_path(code)
+        with file_lock(p):
+            prog = self._require_program(code)
+            prog["blueprint_html"] = safe_html
+            prog["blueprint_version"] = max(1, int(version))
+            prog["updated_at"] = now_utc()
+            atomic_write_json(p, prog)
+        append_audit_jsonl(self.audit_path, {"event": "record_blueprint", "program": code, "html": safe_html, "version": max(1, int(version))})
         return self.get_program_state(code)

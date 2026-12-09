@@ -26,14 +26,17 @@ PHASE_ALLOWED_ACTIONS: dict[str, tuple[str, ...]] = {
     PHASE_INIT: ("register_program", "sync_program_state"),
     PHASE_VISION: ("lock_vision",),
     PHASE_CHUNGUS: ("run_chungus",),
-    PHASE_PRE_SPRINT: ("generate_pre_sprint_preview", "request_sprint_approval"),
+    PHASE_PRE_SPRINT: ("run_blueprint", "generate_pre_sprint_preview", "request_sprint_approval"),
     PHASE_RUNNING: ("get_sprint_status", "resume_paused_sprint", "request_oracle_resolution", "build_after_action"),
-    PHASE_AFTER_ACTION: ("request_oracle_resolution", "build_after_action", "submit_sprint_review"),
-    PHASE_REEVAL_DONE: ("generate_pre_sprint_preview",),
+    PHASE_AFTER_ACTION: ("run_blueprint", "request_oracle_resolution", "build_after_action", "submit_sprint_review"),
+    PHASE_REEVAL_DONE: ("run_blueprint", "generate_pre_sprint_preview"),
 }
 
 MUTABLE_ORACLE_KEYS = ("name", "detail", "check", "kind", "story_code")
 VALID_CHUNGUS_SEQUENCES: tuple[tuple[str, ...], ...] = (
+    ("backlog", "breakdown", "audit", "blueprint"),
+    ("breakdown", "audit", "blueprint"),
+    ("audit", "blueprint"),
     ("backlog", "breakdown", "audit"),
     ("breakdown", "audit"),
     ("audit",),

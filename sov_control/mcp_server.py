@@ -30,7 +30,8 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     {"name": "register_program", "description": "Register a brand-new program in INIT -> VISION_NEGOTIATION.", "inputSchema": {"type": "object", "required": ["program", "repo_slug"], "properties": {"program": {"type": "string"}, "repo_slug": {"type": "string"}, "uat_url": {"type": "string"}, "uat_auth_file": {"type": "string"}, "loop_instance": {"type": "string"}}}},
     {"name": "sync_program_state", "description": "HUMAN-ONLY, INIT-ONLY: onboard an existing in-flight program by verifying Vision, MVP, Sprint, Living Oracle contract, and HTML5 bundle.", "inputSchema": {"type": "object", "required": ["program", "repo_slug", "uat_url", "sprint_id", "oracle_contract_path", "pre_sprint_html"], "properties": {"program": {"type": "string"}, "repo_slug": {"type": "string"}, "uat_url": {"type": "string"}, "sprint_id": {"type": "string"}, "oracle_contract_path": {"type": "string"}, "pre_sprint_html": {"type": "string"}, "after_action_html": {"type": "string"}, "uat_auth_file": {"type": "string"}, "loop_instance": {"type": "string"}}}},
     {"name": "lock_vision", "description": "Transition VISION_NEGOTIATION -> CHUNGUS_READY after verifying Vision + MVP exist in sov-agile.", "inputSchema": {"type": "object", "required": ["program", "note"], "properties": {"program": {"type": "string"}, "note": {"type": "string"}}}},
-    {"name": "run_chungus", "description": "Launch async Big Chungus pipeline (exact backlog->breakdown->audit or suffix ending in audit; max 1 active job per program).", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}, "stages": {"type": "array", "items": {"type": "string"}}}}},
+    {"name": "run_chungus", "description": "Launch async Big Chungus pipeline (backlog->breakdown->audit->blueprint or suffix; max 1 active job per program).", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}, "stages": {"type": "array", "items": {"type": "string"}}}}},
+    {"name": "run_blueprint", "description": "Launch async Whole-App Visual Blueprint synthesis/revision via top model in sov-agent (validates 100% epic coverage + renders Desktop/Phone HTML5 Blueprint + Playwright self-checks).", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}, "human_feedback": {"type": "string"}, "select_family": {"type": "string"}, "select_model": {"type": "string"}}}},
     {"name": "get_job", "description": "Inspect status and results of an async factory job (run_chungus or submit_sprint_review).", "inputSchema": {"type": "object", "required": ["job_id"], "properties": {"job_id": {"type": "string"}}}},
     {"name": "generate_pre_sprint_preview", "description": "Generate Living Oracle v1 + Pre-Sprint HTML5 Explainer for a planned sprint (valid in PRE_SPRINT_REVIEW or BACKLOG_REEVAL_DONE).", "inputSchema": {"type": "object", "required": ["program", "sprint_id", "seed"], "properties": {"program": {"type": "string"}, "sprint_id": {"type": "string"}, "seed": {"type": "object"}}}},
     {"name": "request_sprint_approval", "description": "Validate all sprint-start rails and create a human-only confirmation request pinning HTML/contract/story digests.", "inputSchema": {"type": "object", "required": ["program", "sprint_id"], "properties": {"program": {"type": "string"}, "sprint_id": {"type": "string"}, "summary": {"type": "string"}}}},
@@ -131,6 +132,13 @@ def dispatch_tool(
         raw_st = args.get("stages")
         stages = [str(s) for s in raw_st] if isinstance(raw_st, list) else None
         return jobs.start_chungus(program=str(args.get("program") or ""), stages=stages)
+    if name == "run_blueprint":
+        return jobs.start_blueprint(
+            program=str(args.get("program") or ""),
+            human_feedback=str(args.get("human_feedback") or ""),
+            select_family=str(args.get("select_family") or "google"),
+            select_model=str(args.get("select_model") or "gemini-4-neon-high"),
+        )
     if name == "get_job":
         return jobs.get_job(str(args.get("job_id") or ""))
     if name == "generate_pre_sprint_preview":
@@ -287,6 +295,9 @@ def _render_gallery_index(control: ControlPlane, gallery: BundleGallery, *, wf_s
         except RailViolation:
             continue
         links = []
+        if st["bundle_urls"].get("blueprint"):
+            bp_ver = int(st.get("blueprint_version") or 1)
+            links.append(f'<a class="btn" href="{html.escape(st["bundle_urls"]["blueprint"])}">Whole-App Blueprint (v{bp_ver})</a>')
         if st["bundle_urls"].get("pre_sprint"):
             links.append(f'<a class="btn" href="{html.escape(st["bundle_urls"]["pre_sprint"])}">Pre-Sprint Explainer</a>')
         if st["bundle_urls"].get("after_action"):
