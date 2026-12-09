@@ -25,12 +25,23 @@ PHASE_REEVAL_DONE = "BACKLOG_REEVAL_DONE"
 PHASE_ALLOWED_ACTIONS: dict[str, tuple[str, ...]] = {
     PHASE_INIT: ("register_program", "sync_program_state"),
     PHASE_VISION: ("lock_vision",),
-    PHASE_CHUNGUS: ("run_chungus",),
+    PHASE_CHUNGUS: ("run_chungus", "run_blueprint"),
     PHASE_PRE_SPRINT: ("run_blueprint", "generate_pre_sprint_preview", "request_sprint_approval"),
     PHASE_RUNNING: ("get_sprint_status", "resume_paused_sprint", "request_oracle_resolution", "build_after_action"),
     PHASE_AFTER_ACTION: ("run_blueprint", "request_oracle_resolution", "build_after_action", "submit_sprint_review"),
     PHASE_REEVAL_DONE: ("run_blueprint", "generate_pre_sprint_preview"),
 }
+
+BLUEPRINT_ALLOWED_PHASES: tuple[str, ...] = (
+    PHASE_CHUNGUS,
+    PHASE_PRE_SPRINT,
+    PHASE_AFTER_ACTION,
+    PHASE_REEVAL_DONE,
+)
+DEFAULT_BLUEPRINT_FAMILY = "google"
+DEFAULT_BLUEPRINT_MODEL = "gemini-4-neon-high"
+ALLOWED_BLUEPRINT_FAMILIES: frozenset[str] = frozenset({"google", "anthropic", "openai", "xai", "meta"})
+MAX_BLUEPRINT_FEEDBACK_CHARS = 4000
 
 MUTABLE_ORACLE_KEYS = ("name", "detail", "check", "kind", "story_code")
 VALID_CHUNGUS_SEQUENCES: tuple[tuple[str, ...], ...] = (
@@ -47,6 +58,8 @@ _BUNDLE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,140}\.html$")
 _ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 _REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$")
 _LOOP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
+_BLUEPRINT_MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_DSN_CRED_RE = re.compile(r"(postgres(?:ql)?(?:\+\w+)?://[^:/@\s]+:)([^@\s]+)(@)")
 
 
 class RailViolation(Exception):
@@ -122,6 +135,55 @@ def validate_loop_instance(name: str) -> str:
     if not _LOOP_RE.match(cleaned):
         raise RailViolation("invalid_loop_instance", f"Invalid loop instance: {name!r}")
     return cleaned
+
+
+def validate_blueprint_family(family: str) -> str:
+    if not isinstance(family, str):
+        raise RailViolation("invalid_blueprint_family", "Blueprint family must be a string.")
+    cleaned = family.strip().lower()
+    if cleaned not in ALLOWED_BLUEPRINT_FAMILIES:
+        raise RailViolation(
+            "invalid_blueprint_family",
+            f"Unsupported blueprint family {family!r}; allowed: {sorted(ALLOWED_BLUEPRINT_FAMILIES)}.",
+        )
+    return cleaned
+
+
+def validate_blueprint_model(model: str) -> str:
+    if not isinstance(model, str):
+        raise RailViolation("invalid_blueprint_model", "Blueprint model must be a string.")
+    cleaned = model.strip()
+    if not _BLUEPRINT_MODEL_RE.match(cleaned):
+        raise RailViolation(
+            "invalid_blueprint_model",
+            f"Invalid blueprint model {model!r}; must match ^[a-z0-9][a-z0-9._-]{{0,63}}$.",
+        )
+    return cleaned
+
+
+def validate_blueprint_feedback(feedback: str) -> str:
+    if not isinstance(feedback, str):
+        raise RailViolation("invalid_blueprint_feedback", "Blueprint human_feedback must be a string.")
+    if "\x00" in feedback:
+        raise RailViolation("invalid_blueprint_feedback", "Blueprint human_feedback must not contain NUL bytes.")
+    cleaned = feedback.strip()
+    if len(cleaned) > MAX_BLUEPRINT_FEEDBACK_CHARS:
+        raise RailViolation(
+            "invalid_blueprint_feedback",
+            f"Blueprint human_feedback exceeds max length of {MAX_BLUEPRINT_FEEDBACK_CHARS} characters.",
+        )
+    return cleaned
+
+
+def require_positive_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+        raise RailViolation(f"invalid_{label}", f"Expected positive integer for {label}, got {val!r}.")
+    return val
+
+
+def sanitize_untrusted_text(text: str, *, max_len: int = 300) -> str:
+    redacted = _DSN_CRED_RE.sub(r"\1***\3", str(text or ""))
+    return redacted if len(redacted) <= max_len else redacted[:max_len] + "...<truncated>"
 
 
 def validate_uat_url(url: str, allowed_hosts: tuple[str, ...]) -> str:

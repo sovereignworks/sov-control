@@ -16,7 +16,14 @@ from typing import Any
 from . import __version__
 from .clients import BundleGallery
 from .jobs import JobManager
-from .models import AuthError, RailViolation
+from .models import (
+    ALLOWED_BLUEPRINT_FAMILIES,
+    DEFAULT_BLUEPRINT_FAMILY,
+    DEFAULT_BLUEPRINT_MODEL,
+    MAX_BLUEPRINT_FEEDBACK_CHARS,
+    AuthError,
+    RailViolation,
+)
 from .state_machine import ControlPlane
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -30,9 +37,9 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     {"name": "register_program", "description": "Register a brand-new program in INIT -> VISION_NEGOTIATION.", "inputSchema": {"type": "object", "required": ["program", "repo_slug"], "properties": {"program": {"type": "string"}, "repo_slug": {"type": "string"}, "uat_url": {"type": "string"}, "uat_auth_file": {"type": "string"}, "loop_instance": {"type": "string"}}}},
     {"name": "sync_program_state", "description": "HUMAN-ONLY, INIT-ONLY: onboard an existing in-flight program by verifying Vision, MVP, Sprint, Living Oracle contract, and HTML5 bundle.", "inputSchema": {"type": "object", "required": ["program", "repo_slug", "uat_url", "sprint_id", "oracle_contract_path", "pre_sprint_html"], "properties": {"program": {"type": "string"}, "repo_slug": {"type": "string"}, "uat_url": {"type": "string"}, "sprint_id": {"type": "string"}, "oracle_contract_path": {"type": "string"}, "pre_sprint_html": {"type": "string"}, "after_action_html": {"type": "string"}, "uat_auth_file": {"type": "string"}, "loop_instance": {"type": "string"}}}},
     {"name": "lock_vision", "description": "Transition VISION_NEGOTIATION -> CHUNGUS_READY after verifying Vision + MVP exist in sov-agile.", "inputSchema": {"type": "object", "required": ["program", "note"], "properties": {"program": {"type": "string"}, "note": {"type": "string"}}}},
-    {"name": "run_chungus", "description": "Launch async Big Chungus pipeline (backlog->breakdown->audit->blueprint or suffix; max 1 active job per program).", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}, "stages": {"type": "array", "items": {"type": "string"}}}}},
-    {"name": "run_blueprint", "description": "Launch async Whole-App Visual Blueprint synthesis/revision via top model in sov-agent (validates 100% epic coverage + renders Desktop/Phone HTML5 Blueprint + Playwright self-checks).", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}, "human_feedback": {"type": "string"}, "select_family": {"type": "string"}, "select_model": {"type": "string"}}}},
-    {"name": "get_job", "description": "Inspect status and results of an async factory job (run_chungus or submit_sprint_review).", "inputSchema": {"type": "object", "required": ["job_id"], "properties": {"job_id": {"type": "string"}}}},
+    {"name": "run_chungus", "description": "Launch async Big Chungus pipeline (valid sequences always include audit, with optional trailing blueprint; max 1 active job per program).", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}, "stages": {"type": "array", "items": {"type": "string"}}}}},
+    {"name": "run_blueprint", "description": "Launch async Whole-App Visual Blueprint synthesis/revision via top model in sov-agent (validates 100% epic coverage + renders Desktop/Phone HTML5 Blueprint + Playwright self-checks).", "inputSchema": {"type": "object", "required": ["program"], "additionalProperties": False, "properties": {"program": {"type": "string"}, "human_feedback": {"type": "string", "maxLength": MAX_BLUEPRINT_FEEDBACK_CHARS}, "select_family": {"type": "string", "enum": sorted(ALLOWED_BLUEPRINT_FAMILIES)}, "select_model": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,63}$", "maxLength": 64}}}},
+    {"name": "get_job", "description": "Inspect status and results of an async factory job (run_chungus, run_blueprint, or submit_sprint_review).", "inputSchema": {"type": "object", "required": ["job_id"], "properties": {"job_id": {"type": "string"}}}},
     {"name": "generate_pre_sprint_preview", "description": "Generate Living Oracle v1 + Pre-Sprint HTML5 Explainer for a planned sprint (valid in PRE_SPRINT_REVIEW or BACKLOG_REEVAL_DONE).", "inputSchema": {"type": "object", "required": ["program", "sprint_id", "seed"], "properties": {"program": {"type": "string"}, "sprint_id": {"type": "string"}, "seed": {"type": "object"}}}},
     {"name": "request_sprint_approval", "description": "Validate all sprint-start rails and create a human-only confirmation request pinning HTML/contract/story digests.", "inputSchema": {"type": "object", "required": ["program", "sprint_id"], "properties": {"program": {"type": "string"}, "sprint_id": {"type": "string"}, "summary": {"type": "string"}}}},
     {"name": "get_sprint_status", "description": "Get live story status counts, pending Oracle sign-offs, and HTML5 URLs for the current sprint.", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}}}},
@@ -133,11 +140,18 @@ def dispatch_tool(
         stages = [str(s) for s in raw_st] if isinstance(raw_st, list) else None
         return jobs.start_chungus(program=str(args.get("program") or ""), stages=stages)
     if name == "run_blueprint":
+        allowed_bp_keys = {"program", "human_feedback", "select_family", "select_model"}
+        extra_keys = sorted(set(args.keys()) - allowed_bp_keys)
+        if extra_keys:
+            raise RailViolation("unexpected_arguments", f"Unexpected run_blueprint arguments: {extra_keys}.")
+        for k in allowed_bp_keys:
+            if k in args and args[k] is not None and not isinstance(args[k], str):
+                raise RailViolation("invalid_argument_type", f"Argument {k!r} must be a string.")
         return jobs.start_blueprint(
-            program=str(args.get("program") or ""),
-            human_feedback=str(args.get("human_feedback") or ""),
-            select_family=str(args.get("select_family") or "google"),
-            select_model=str(args.get("select_model") or "gemini-4-neon-high"),
+            program=args["program"] if isinstance(args.get("program"), str) else "",
+            human_feedback=args["human_feedback"] if isinstance(args.get("human_feedback"), str) else "",
+            select_family=args["select_family"] if isinstance(args.get("select_family"), str) else DEFAULT_BLUEPRINT_FAMILY,
+            select_model=args["select_model"] if isinstance(args.get("select_model"), str) else DEFAULT_BLUEPRINT_MODEL,
         )
     if name == "get_job":
         return jobs.get_job(str(args.get("job_id") or ""))
@@ -296,8 +310,9 @@ def _render_gallery_index(control: ControlPlane, gallery: BundleGallery, *, wf_s
             continue
         links = []
         if st["bundle_urls"].get("blueprint"):
-            bp_ver = int(st.get("blueprint_version") or 1)
-            links.append(f'<a class="btn" href="{html.escape(st["bundle_urls"]["blueprint"])}">Whole-App Blueprint (v{bp_ver})</a>')
+            bp_ver = st.get("blueprint_version")
+            ver_suffix = f" (v{bp_ver})" if isinstance(bp_ver, int) and not isinstance(bp_ver, bool) and bp_ver >= 1 else ""
+            links.append(f'<a class="btn" href="{html.escape(st["bundle_urls"]["blueprint"])}">Whole-App Blueprint{ver_suffix}</a>')
         if st["bundle_urls"].get("pre_sprint"):
             links.append(f'<a class="btn" href="{html.escape(st["bundle_urls"]["pre_sprint"])}">Pre-Sprint Explainer</a>')
         if st["bundle_urls"].get("after_action"):
