@@ -18,3 +18,14 @@ prefix = "program:"
 arg_key = "program"
 value_format = "program_code"
 scopeless_tools = ["sovworks.list_programs", "sovworks.get_job"]
+
+[widget]
+uri = "ui://sovworks-ops/factory-board"
+allowed_tools = ["sovworks.get_program_state"]
+default_scope = "program:CODEX"
+
+[[widget.quick_actions]]
+label = "Sync SovWorks Factory"
+tool = "sovworks.get_program_state"
+scope = "program:CODEX"
+args = { program = "CODEX" }
