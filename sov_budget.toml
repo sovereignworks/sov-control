@@ -24,6 +24,7 @@ capabilities = [
   { id = "job-manager", note = "Async Chungus, Blueprint, and Sprint Review job coordinator" },
   { id = "dual-port-mcp-gallery", note = "Authenticated MCP control server + read-only HTML5 gallery" },
   { id = "operator-cli", note = "Operator CLI and sov-control-approve entrypoints" },
+  { id = "sov-app-pack-bridge", note = "SOV App v1.2 stdio MCP adapter and packs/sovworks-ops Expert Pack" },
 ]
 
 [file_statement_overrides]
