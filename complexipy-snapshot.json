@@ -1,0 +1,124 @@
+[
+  {
+    "path": "sov_control/blueprint_pillars.py",
+    "file_name": "blueprint_pillars.py",
+    "functions": [
+      {
+        "name": "BlueprintPillarMixin::record_blueprint",
+        "complexity": 18
+      },
+      {
+        "name": "BlueprintPillarMixin::_compute_pillar_digests",
+        "complexity": 24
+      },
+      {
+        "name": "BlueprintPillarMixin::_evaluate_pillar_status",
+        "complexity": 34
+      }
+    ]
+  },
+  {
+    "path": "sov_control/clients.py",
+    "file_name": "clients.py",
+    "functions": [
+      {
+        "name": "ContractInspector::read_summary",
+        "complexity": 22
+      }
+    ]
+  },
+  {
+    "path": "sov_control/jobs.py",
+    "file_name": "jobs.py",
+    "functions": [
+      {
+        "name": "JobManager::start_sprint_review",
+        "complexity": 17
+      },
+      {
+        "name": "JobManager::start_chungus",
+        "complexity": 25
+      },
+      {
+        "name": "_default_plan_runner",
+        "complexity": 26
+      }
+    ]
+  },
+  {
+    "path": "sov_control/mcp_server.py",
+    "file_name": "mcp_server.py",
+    "functions": [
+      {
+        "name": "_render_approval_inspection_page",
+        "complexity": 17
+      },
+      {
+        "name": "handle_mcp_payload",
+        "complexity": 24
+      },
+      {
+        "name": "make_control_server",
+        "complexity": 30
+      },
+      {
+        "name": "_render_gallery_index",
+        "complexity": 42
+      },
+      {
+        "name": "make_gallery_server",
+        "complexity": 56
+      },
+      {
+        "name": "dispatch_tool",
+        "complexity": 92
+      }
+    ]
+  },
+  {
+    "path": "sov_control/models.py",
+    "file_name": "models.py",
+    "functions": [
+      {
+        "name": "resolve_oracle_amendment_in_file",
+        "complexity": 36
+      }
+    ]
+  },
+  {
+    "path": "sov_control/state_machine.py",
+    "file_name": "state_machine.py",
+    "functions": [
+      {
+        "name": "ControlPlane::_execute_sprint_start",
+        "complexity": 16
+      },
+      {
+        "name": "ControlPlane::resume_paused_sprint",
+        "complexity": 19
+      },
+      {
+        "name": "ControlPlane::sync_program_state",
+        "complexity": 22
+      },
+      {
+        "name": "ControlPlane::confirm_approval",
+        "complexity": 26
+      }
+    ]
+  },
+  {
+    "path": "sov_control/workflow_backend.py",
+    "file_name": "workflow_backend.py",
+    "functions": [
+      {
+        "name": "DBOSControlBackend::get_job",
+        "complexity": 19
+      },
+      {
+        "name": "_ensure_workflows_registered",
+        "complexity": 81
+      }
+    ]
+  }
+]
