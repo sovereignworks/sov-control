@@ -13,12 +13,13 @@ jobs:
         run: |
           /usr/bin/python3 -m venv .venv
           .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install ruff pyright tach vulture
-      - name: Static gates (ruff, pyright, tach, vulture)
+          .venv/bin/pip install ruff pyright tach vulture complexipy
+      - name: Static gates (ruff, pyright, tach, vulture, complexipy)
         run: |
           .venv/bin/ruff check sov_control tests
           .venv/bin/pyright sov_control
           .venv/bin/tach check
           .venv/bin/vulture sov_control --min-confidence 80
+          .venv/bin/complexipy --isolated --no-ignore --max-complexity-allowed 15 --failed --plain -- sov_control
       - name: Unit & adversarial rail tests
         run: .venv/bin/python -W error -m unittest discover -s tests -v

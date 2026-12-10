@@ -1,0 +1,36 @@
+schema_version = 1
+mode = "capability_budget"
+
+base_statements = 600
+per_capability_statements = 220
+
+max_file_statements = 260
+max_func_statements = 65
+max_cognitive_complexity = 15
+max_test_file_lines = 500
+max_test_lines = 5000
+max_inline_blob_lines = 35
+min_clone_statements = 12
+forbid_multi_stmt_lines = true
+enforce_format = false
+
+capabilities = [
+  { id = "models-and-audit", note = "Domain models, validation, canonical hashing, audit JSONL" },
+  { id = "clients-and-gallery", note = "Agile RPC client, ContractInspector, read-only BundleGallery" },
+  { id = "hooks-and-approvals", note = "Approval store and sprint/oracle lifecycle hooks" },
+  { id = "state-machine-rails", note = "7-phase ControlPlane lifecycle rails" },
+  { id = "blueprint-and-pillars", note = "Whole-App Blueprint staging and 3-Pillar Sign-Off gate" },
+  { id = "dbos-workflow-backend", note = "Durable DBOS workflow execution backend" },
+  { id = "job-manager", note = "Async Chungus, Blueprint, and Sprint Review job coordinator" },
+  { id = "dual-port-mcp-gallery", note = "Authenticated MCP control server + read-only HTML5 gallery" },
+  { id = "operator-cli", note = "Operator CLI and sov-control-approve entrypoints" },
+]
+
+[file_statement_overrides]
+"sov_control/blueprint_pillars.py" = 285
+"sov_control/mcp_server.py" = 385
+"sov_control/state_machine.py" = 465
+"sov_control/workflow_backend.py" = 305
+
+[func_statement_overrides]
+"sov_control/cli.py:main" = 68

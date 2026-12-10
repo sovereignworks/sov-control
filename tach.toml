@@ -14,8 +14,12 @@ path = "sov_control.hooks"
 depends_on = ["sov_control.models"]
 
 [[modules]]
+path = "sov_control.blueprint_pillars"
+depends_on = ["sov_control.models"]
+
+[[modules]]
 path = "sov_control.state_machine"
-depends_on = ["sov_control.models", "sov_control.clients", "sov_control.hooks"]
+depends_on = ["sov_control.models", "sov_control.clients", "sov_control.hooks", "sov_control.blueprint_pillars"]
 
 [[modules]]
 path = "sov_control.workflow_backend"
