@@ -1,0 +1,116 @@
+servers:
+  sovworks_ops:
+    command: ["/home/neon/work/sov-shell/.venv/bin/python", "-I", "-m", "sov_control.sov_app_mcp"]
+    env_allowlist:
+      - "SOV_CONTROL_URL"
+      - "SOV_CONTROL_TOKEN_FILE"
+
+ui_resources:
+  - uri: "ui://sovworks-ops/factory-board"
+    name: "SovWorks Factory Board"
+    description: "Read-only live SovWorks phase, 3-Pillar gate, and Living Oracle status card"
+    path: "ui/factory_board.html"
+    mime_type: "text/html;profile=mcp-app"
+
+tools:
+  - name: "sovworks.list_programs"
+    server: "sovworks_ops"
+    data_class: "factory_ops"
+    description: "List all programs registered in SovWorks with their current lifecycle phase and sprint."
+    ui_resource: "ui://sovworks-ops/factory-board"
+    input_schema:
+      type: object
+      additionalProperties: false
+      properties: {}
+
+  - name: "sovworks.get_program_state"
+    server: "sovworks_ops"
+    data_class: "factory_ops"
+    description: "Inspect authoritative program phase, 3-Pillar Sign-Off status, Living Oracle health, and HTML5 Gallery URLs."
+    ui_resource: "ui://sovworks-ops/factory-board"
+    input_schema:
+      type: object
+      additionalProperties: false
+      required: ["program"]
+      properties:
+        program: { type: string, pattern: "^[A-Z0-9][A-Z0-9_-]{1,23}$" }
+
+  - name: "sovworks.get_sprint_status"
+    server: "sovworks_ops"
+    data_class: "factory_ops"
+    description: "Inspect live story counts, pending Living Oracle sign-offs, and HTML5 bundle URLs for the active sprint."
+    ui_resource: "ui://sovworks-ops/factory-board"
+    input_schema:
+      type: object
+      additionalProperties: false
+      required: ["program"]
+      properties:
+        program: { type: string, pattern: "^[A-Z0-9][A-Z0-9_-]{1,23}$" }
+
+  - name: "sovworks.get_job"
+    server: "sovworks_ops"
+    data_class: "factory_ops"
+    description: "Inspect status and results of an async SovWorks factory job."
+    input_schema:
+      type: object
+      additionalProperties: false
+      required: ["job_id"]
+      properties:
+        job_id: { type: string, maxLength: 80 }
+
+  - name: "sovworks.request_pillar_approval"
+    server: "sovworks_ops"
+    data_class: "factory_control"
+    description: "Tier-2 confirm-gated: create a 3-Pillar Sign-Off confirmation request pinning current digests."
+    input_schema:
+      type: object
+      additionalProperties: false
+      required: ["program"]
+      properties:
+        program: { type: string, pattern: "^[A-Z0-9][A-Z0-9_-]{1,23}$" }
+        pillars:
+          type: array
+          items: { type: string, enum: ["functionality", "gui", "architecture"] }
+          minItems: 1
+          uniqueItems: true
+        summary: { type: string, maxLength: 300 }
+
+  - name: "sovworks.request_sprint_approval"
+    server: "sovworks_ops"
+    data_class: "factory_control"
+    description: "Tier-2 confirm-gated: validate sprint-start rails and open a human confirmation request."
+    input_schema:
+      type: object
+      additionalProperties: false
+      required: ["program", "sprint_id"]
+      properties:
+        program: { type: string, pattern: "^[A-Z0-9][A-Z0-9_-]{1,23}$" }
+        sprint_id: { type: string, maxLength: 80 }
+        summary: { type: string, maxLength: 300 }
+
+  - name: "sovworks.build_after_action"
+    server: "sovworks_ops"
+    data_class: "factory_control"
+    description: "Tier-2 confirm-gated: run 0-token Living Oracle evaluate and render an After-Action HTML5 report."
+    input_schema:
+      type: object
+      additionalProperties: false
+      required: ["program"]
+      properties:
+        program: { type: string, pattern: "^[A-Z0-9][A-Z0-9_-]{1,23}$" }
+        evidence_json_path: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\\.json$" }
+        finalize: { type: boolean }
+
+  - name: "sovworks.run_blueprint"
+    server: "sovworks_ops"
+    data_class: "factory_control"
+    description: "Tier-2 confirm-gated: launch an async Whole-App Visual Blueprint synthesis/revision pass."
+    input_schema:
+      type: object
+      additionalProperties: false
+      required: ["program"]
+      properties:
+        program: { type: string, pattern: "^[A-Z0-9][A-Z0-9_-]{1,23}$" }
+        human_feedback: { type: string, maxLength: 4000 }
+        select_family: { type: string, enum: ["anthropic", "google", "meta", "openai", "xai"] }
+        select_model: { type: string, maxLength: 64 }

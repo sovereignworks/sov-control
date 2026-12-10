@@ -1,0 +1,18 @@
+default_action: deny
+max_index_bytes: 8192
+audit_classes:
+  - factory_ops
+  - factory_control
+
+rules:
+  # Tier 0: Deterministic read-only factory inspection
+  sovworks.list_programs: allow
+  sovworks.get_program_state: allow
+  sovworks.get_sprint_status: allow
+  sovworks.get_job: allow
+
+  # Tier 2: State-changing / async factory operations (always require confirmation ticket)
+  sovworks.request_pillar_approval: confirm
+  sovworks.request_sprint_approval: confirm
+  sovworks.build_after_action: confirm
+  sovworks.run_blueprint: confirm

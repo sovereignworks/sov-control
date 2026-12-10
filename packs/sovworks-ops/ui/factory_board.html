@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline';" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SovWorks Factory Board</title>
+<style>
+  body { margin: 0; padding: 10px 12px; font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; font-size: 12px; }
+  .head { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-bottom: 6px; }
+  .title { font-weight: 800; font-size: 13px; color: #facc15; }
+  .badge { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; font-weight: 700; background: #1e3a8a; color: #dbeafe; }
+  .badge.ok { background: #166534; color: #dcfce7; }
+  .badge.stale { background: #9a3412; color: #ffedd5; }
+  .meta { color: #94a3b8; font-size: 11px; margin-bottom: 6px; line-height: 1.4; }
+  .pillars { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 8px; }
+  button { background: #1e293b; color: #f8fafc; border: 1px solid #334155; border-radius: 6px; padding: 4px 9px; font-size: 11px; font-weight: 700; cursor: pointer; }
+  button:disabled { opacity: 0.5; cursor: default; }
+  button:hover:not(:disabled) { border-color: #facc15; }
+</style>
+</head>
+<body>
+  <div class="head">
+    <span class="title" id="progTitle">SovWorks Factory Board</span>
+    <span class="badge" id="phaseBadge">Standby</span>
+  </div>
+  <div class="meta" id="oracleMeta">Waiting for live SovWorks program state...</div>
+  <div class="pillars" id="pillarsRow"></div>
+  <button id="refreshBtn" type="button" disabled>Refresh Live State</button>
+
+<script>
+let parentOrigin = null;
+let initialized = false;
+let reqSeq = 0;
+let activeProgram = null;
+const _PROG_RE = /^[A-Z0-9][A-Z0-9_-]{1,23}$/;
+
+function postToHost(msg) {
+  window.parent.postMessage(msg, parentOrigin || "*");
+}
+
+function unwrapPayload(raw) {
+  let obj = raw;
+  if (obj && typeof obj === "object" && obj.result && typeof obj.result === "object") obj = obj.result;
+  if (obj && typeof obj === "object" && obj.structuredContent && typeof obj.structuredContent === "object") obj = obj.structuredContent;
+  return obj && typeof obj === "object" ? obj : {};
+}
+
+function renderState(payload) {
+  const data = unwrapPayload(payload);
+  if (data.ok === false) {
+    document.getElementById("oracleMeta").textContent = "Unable to load program state.";
+    return;
+  }
+  if (!data.program || !_PROG_RE.test(String(data.program)) || typeof data.phase !== "string") return;
+  activeProgram = String(data.program);
+  document.getElementById("refreshBtn").disabled = !initialized;
+  document.getElementById("progTitle").textContent = `${activeProgram} (Blueprint v${Number(data.blueprint_version || 0)})`;
+  const pb = document.getElementById("phaseBadge");
+  pb.textContent = String(data.phase || "UNKNOWN");
+  const oc = (data.oracle_contract && typeof data.oracle_contract === "object") ? data.oracle_contract : {};
+  pb.className = "badge " + (oc.latest_evaluation_ok ? "ok" : "");
+
+  const pend = Array.isArray(data.pending_approvals) ? data.pending_approvals.length : 0;
+  document.getElementById("oracleMeta").textContent =
+    `Oracles: ${Number(oc.active_oracles || 0)} (${oc.latest_evaluation_ok ? "PASS" : "CHECK"}) | Pending Approvals: ${pend}`;
+
+  const row = document.getElementById("pillarsRow");
+  row.replaceChildren();
+  const pillars = (data.pillar_approvals && typeof data.pillar_approvals === "object") ? data.pillar_approvals : {};
+  for (const name of ["functionality", "gui", "architecture"]) {
+    const info = pillars[name];
+    if (!info || typeof info !== "object") continue;
+    const sp = document.createElement("span");
+    sp.className = "badge " + (info.status === "approved" ? "ok" : "stale");
+    sp.textContent = `${name}: ${String(info.status || "unknown")}`;
+    row.appendChild(sp);
+  }
+}
+
+window.addEventListener("message", (ev) => {
+  if (ev.source !== window.parent) return;
+  if (!parentOrigin && ev.origin && ev.origin !== "null") parentOrigin = ev.origin;
+  if (parentOrigin && ev.origin !== parentOrigin) return;
+  const msg = ev.data;
+  if (!msg || msg.jsonrpc !== "2.0") return;
+  if (msg.id === 1 && msg.result) {
+    initialized = true;
+    if (activeProgram) document.getElementById("refreshBtn").disabled = false;
+    postToHost({ jsonrpc: "2.0", method: "ui/notifications/initialized", params: {} });
+    return;
+  }
+  if (msg.method === "ui/notifications/tool-result" && msg.params) {
+    renderState(msg.params.structuredContent);
+    return;
+  }
+  if (msg.result && msg.result.structuredContent) {
+    renderState(msg.result.structuredContent);
+  }
+});
+
+document.getElementById("refreshBtn").addEventListener("click", () => {
+  if (!initialized || !activeProgram) return;
+  reqSeq += 1;
+  postToHost({
+    jsonrpc: "2.0",
+    id: 100 + reqSeq,
+    method: "tools/call",
+    params: { name: "sovworks.get_program_state", arguments: { program: activeProgram } },
+  });
+});
+
+reqSeq = 1;
+postToHost({
+  jsonrpc: "2.0",
+  id: 1,
+  method: "ui/initialize",
+  params: { protocolVersion: "2025-11-21", appInfo: { name: "sovworks-factory-board", version: "0.2.0" }, appCapabilities: {} },
+});
+</script>
+</body>
+</html>

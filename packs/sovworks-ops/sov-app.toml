@@ -1,0 +1,31 @@
+schema_version = 1
+
+[app]
+id = "sov-control"
+name = "SovWorks Control Plane"
+version = "0.2.0"
+kind = "sov-app"
+pack_dir = "packs/sovworks-ops"
+ui_resource = "ui://sovworks-ops/factory-board"
+
+[contracts]
+consumes = []
+produces = ["sov.factory.status@1"]
+
+[scope]
+tool_prefix = "sovworks."
+prefix = "program:"
+arg_key = "program"
+value_format = "program_code"
+scopeless_tools = ["sovworks.list_programs", "sovworks.get_job"]
+
+[widget]
+uri = "ui://sovworks-ops/factory-board"
+allowed_tools = ["sovworks.get_program_state"]
+default_scope = "program:CODEX"
+
+[[widget.quick_actions]]
+label = "Sync SovWorks Factory"
+tool = "sovworks.get_program_state"
+scope = "program:CODEX"
+args = { program = "CODEX" }

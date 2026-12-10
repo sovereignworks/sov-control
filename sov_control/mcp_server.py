@@ -55,6 +55,18 @@ TOOL_CATALOG: list[dict[str, Any]] = [
 COCKPIT_CONFIRM_TOOLS = frozenset({"confirm_approval", "resume_paused_sprint"})
 PRIVILEGED_TOOLS = frozenset({"confirm_approval", "resume_paused_sprint", "sync_program_state"})
 COCKPIT_TOOLS = frozenset(t["name"] for t in TOOL_CATALOG if t["name"] not in PRIVILEGED_TOOLS)
+AGENT_TOOLS = frozenset(
+    {
+        "list_programs",
+        "get_program_state",
+        "get_sprint_status",
+        "get_job",
+        "request_pillar_approval",
+        "request_sprint_approval",
+        "build_after_action",
+        "run_blueprint",
+    }
+)
 HUMAN_TOOLS = frozenset(t["name"] for t in TOOL_CATALOG)
 
 
@@ -63,6 +75,8 @@ def _allowed_tools_for(scope: str, control: ControlPlane) -> frozenset[str]:
         return HUMAN_TOOLS
     if scope == "cockpit":
         return (COCKPIT_TOOLS | COCKPIT_CONFIRM_TOOLS) if control.allow_cockpit_confirm else COCKPIT_TOOLS
+    if scope == "sov_app_agent":
+        return AGENT_TOOLS
     return frozenset()
 
 
