@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
-from sov_control.mcp_server import PRIVILEGED_TOOLS, _allowed_tools_for
+from sov_control.mcp_server import AGENT_TOOLS, PRIVILEGED_TOOLS, _allowed_tools_for
 from sov_control.models import RailViolation
 from sov_control.sov_app_mcp import (
     _TOOL_MAP,
@@ -52,11 +52,19 @@ class TestSovAppPackAndBridge(unittest.TestCase):
             self.assertNotIn(priv, policy_text)
             self.assertNotIn(priv, _TOOL_MAP.values())
 
-        # Upstream sov-control default cockpit scope MUST refuse all privileged human-only ops.
-        fake_ctrl = types.SimpleNamespace(allow_cockpit_confirm=False)
-        cockpit_allowed = _allowed_tools_for("cockpit", fake_ctrl)  # type: ignore[arg-type]
-        for priv in PRIVILEGED_TOOLS:
-            self.assertNotIn(priv, cockpit_allowed)
+        # Assert PRIVILEGED_TOOLS explicitly contains all 3 human-only ops (non-vacuous check).
+        self.assertTrue({"confirm_approval", "resume_paused_sprint", "sync_program_state"} <= PRIVILEGED_TOOLS)
+        # Upstream dedicated 'agent' scope MUST refuse all privileged ops even when allow_cockpit_confirm=True!
+        ctrl_strict = types.SimpleNamespace(allow_cockpit_confirm=False)
+        ctrl_cockpit_on = types.SimpleNamespace(allow_cockpit_confirm=True)
+        for allowed in (
+            _allowed_tools_for("cockpit", ctrl_strict),  # type: ignore[arg-type]
+            _allowed_tools_for("sov_app_agent", ctrl_strict),  # type: ignore[arg-type]
+            _allowed_tools_for("sov_app_agent", ctrl_cockpit_on),  # type: ignore[arg-type]
+        ):
+            for priv in PRIVILEGED_TOOLS:
+                self.assertNotIn(priv, allowed)
+        self.assertEqual(set(_TOOL_MAP.values()), set(AGENT_TOOLS))
 
     def test_loopback_url_proxy_bypass_and_token_file_hardening(self) -> None:
         self.assertEqual(validate_loopback_url("http://127.0.0.1:18785/"), "http://127.0.0.1:18785")
@@ -150,7 +158,9 @@ class TestSovAppPackAndBridge(unittest.TestCase):
         for bad_path in ("/etc/passwd", "/etc/sovworks/control_token_cockpit", "~/a.json", "sub/a.json", "../a.json", "a.json\x00"):
             with self.assertRaises(ValueError, msg=bad_path):
                 validate_tool_args("sovworks.build_after_action", {"program": "CODEX", "evidence_json_path": bad_path})
-        # Reject control/newline chars in summary.
+        # Reject finalize=True (strictly human-only) and control/newline chars in summary.
+        with self.assertRaises(ValueError):
+            validate_tool_args("sovworks.build_after_action", {"program": "CODEX", "finalize": True})
         with self.assertRaises(ValueError):
             validate_tool_args("sovworks.request_pillar_approval", {"program": "CODEX", "summary": "ok\nevil"})
 
@@ -196,6 +206,17 @@ class TestSovAppPackAndBridge(unittest.TestCase):
         self.assertFalse(lines[2]["result"]["isError"])
         self.assertTrue(lines[3]["result"]["isError"])
         self.assertEqual(lines[4]["error"]["code"], -32602)
+        # Oversized line is drained cleanly so subsequent valid request still succeeds.
+        huge_plus_ok = io.StringIO(
+            '{"a":"' + ("x" * (260 * 1024)) + '"}\n'
+            + json.dumps({"jsonrpc": "2.0", "id": 77, "method": "ping"}) + "\n"
+        )
+        huge_out = io.StringIO()
+        serve_stdio(fake_transport, stdin=huge_plus_ok, stdout=huge_out)
+        huge_lines = [json.loads(ln) for ln in huge_out.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(len(huge_lines), 2)
+        self.assertEqual(huge_lines[0]["error"]["code"], -32600)
+        self.assertEqual(huge_lines[1]["id"], 77)
         self.assertEqual(len(calls), 2)
 
 

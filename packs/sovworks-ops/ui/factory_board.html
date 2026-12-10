@@ -52,7 +52,7 @@ function renderState(payload) {
     document.getElementById("oracleMeta").textContent = "Unable to load program state.";
     return;
   }
-  if (!data.program || !_PROG_RE.test(String(data.program))) return;
+  if (!data.program || !_PROG_RE.test(String(data.program)) || typeof data.phase !== "string") return;
   activeProgram = String(data.program);
   document.getElementById("refreshBtn").disabled = !initialized;
   document.getElementById("progTitle").textContent = `${activeProgram} (Blueprint v${Number(data.blueprint_version || 0)})`;

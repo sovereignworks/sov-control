@@ -31,13 +31,14 @@ from .models import (
 )
 
 DEFAULT_CONTROL_URL = "http://127.0.0.1:18785"
+DEFAULT_AGENT_TOKEN_FILE = "/etc/sovworks/control_token_agent"
 DEFAULT_TOKEN_FILE = "/etc/sovworks/control_token_cockpit"
 _LOOPBACK_IPS = frozenset({"127.0.0.1", "::1"})
 _MAX_RESP_BYTES = 2 * 1024 * 1024
 _MAX_LINE_BYTES = 256 * 1024
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/=-]{16,512}$")
 _EVIDENCE_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}\.json$")
-_CTRL_OR_BIDI_RE = re.compile(r"[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]")
+_CTRL_OR_BIDI_RE = re.compile(r"[\x00-\x1f\x7f\u0085\u061c\u200b-\u200f\u2028-\u202e\u2066-\u2069\ufeff]")
 _SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
 _TOOL_MAP: dict[str, str] = {
@@ -144,8 +145,8 @@ def validate_loopback_url(raw_url: str) -> str:
 
 
 def load_token_file(path_str: str) -> str:
-    """Open token file with O_NOFOLLOW + fstat owner/mode checks and strict charset validation."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    """Open token file with O_NOFOLLOW|O_NONBLOCK + fstat owner/mode checks and strict charset validation."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path_str, flags)
     except OSError:
@@ -198,7 +199,9 @@ def _validate_after_action_args(args: dict[str, Any], clean: dict[str, Any]) -> 
     if "finalize" in args:
         if not isinstance(args["finalize"], bool):
             raise ValueError("finalize must be a boolean")
-        clean["finalize"] = args["finalize"]
+        if args["finalize"]:
+            raise ValueError("finalize=true is strictly human-only")
+        clean["finalize"] = False
 
 
 def _validate_pillar_approval_args(args: dict[str, Any], clean: dict[str, Any]) -> None:
@@ -359,7 +362,7 @@ def handle_rpc_line(raw_line: str, transport: TransportFn) -> str | None:
     params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
     if method == "initialize":
         req_ver = str(params.get("protocolVersion") or "")
-        ver = req_ver if req_ver in _SUPPORTED_PROTOCOLS else _SUPPORTED_PROTOCOLS[-1]
+        ver = req_ver if req_ver in _SUPPORTED_PROTOCOLS else _SUPPORTED_PROTOCOLS[0]
         res: dict[str, Any] = {
             "protocolVersion": ver,
             "capabilities": {"tools": {}},
@@ -379,28 +382,56 @@ def handle_rpc_line(raw_line: str, transport: TransportFn) -> str | None:
     return json.dumps({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "Method not found"}})
 
 
+def _write_line(stdout: TextIO, payload: str) -> bool:
+    try:
+        stdout.write(payload + "\n")
+        stdout.flush()
+    except BrokenPipeError:
+        return False
+    return True
+
+
+def _read_bounded_line(stdin: TextIO) -> tuple[str | None, str | None]:
+    """Read one line; returns (line_or_None_on_eof, error_json_or_None)."""
+    try:
+        line = stdin.readline(_MAX_LINE_BYTES + 2)
+    except UnicodeDecodeError:
+        return "", json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid UTF-8"}})
+    if not line:
+        return None, None
+    if len(line) > _MAX_LINE_BYTES and not line.endswith("\n"):
+        while chunk := stdin.readline(_MAX_LINE_BYTES):
+            if chunk.endswith("\n"):
+                break
+        return "", json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Request too large"}})
+    return line, None
+
+
 def serve_stdio(transport: TransportFn, *, stdin: TextIO = sys.stdin, stdout: TextIO = sys.stdout) -> None:
     while True:
-        try:
-            line = stdin.readline(_MAX_LINE_BYTES + 2)
-        except UnicodeDecodeError:
-            stdout.write(json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid UTF-8"}}) + "\n")
-            stdout.flush()
+        line, err = _read_bounded_line(stdin)
+        if err is not None:
+            if not _write_line(stdout, err):
+                return
             continue
-        if not line:
-            break
+        if line is None:
+            return
         if not line.strip():
             continue
         reply = handle_rpc_line(line, transport)
-        if reply is not None:
-            stdout.write(reply + "\n")
-            stdout.flush()
+        if reply is not None and not _write_line(stdout, reply):
+            return
+
+
+def _resolve_default_token_file() -> str:
+    if explicit := os.environ.get("SOV_CONTROL_TOKEN_FILE"):
+        return explicit
+    return DEFAULT_AGENT_TOKEN_FILE if os.path.exists(DEFAULT_AGENT_TOKEN_FILE) else DEFAULT_TOKEN_FILE
 
 
 def main() -> int:
     url = os.environ.get("SOV_CONTROL_URL") or DEFAULT_CONTROL_URL
-    tok_file = os.environ.get("SOV_CONTROL_TOKEN_FILE") or DEFAULT_TOKEN_FILE
-    transport = ControlHttpTransport(url, load_token_file(tok_file))
+    transport = ControlHttpTransport(url, load_token_file(_resolve_default_token_file()))
     serve_stdio(transport)
     return 0
 
