@@ -21,6 +21,8 @@ from .models import (
     atomic_write_json,
     file_lock,
     now_utc,
+    owner_alive,
+    proc_start_ticks,
     require_positive_int,
     sanitize_untrusted_text,
     validate_blueprint_family,
@@ -153,20 +155,24 @@ class JobManager:
         self._active_by_program: dict[str, str] = {}
         self._reconcile_stale_jobs()
 
+    def _reconcile_job_file(self, p: Path) -> dict[str, Any] | None:
+        try:
+            with file_lock(p):
+                rec = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(rec, dict):
+                    return None
+                if rec.get("status") == "running" and not owner_alive(rec):
+                    rec.update({"status": "interrupted_by_restart", "finished_at": now_utc(), "error": "process_restarted_while_running"})
+                    atomic_write_json(p, rec, mode=0o600)
+                return rec
+        except (OSError, ValueError):
+            return None
+
     def _reconcile_stale_jobs(self) -> None:
         if not self.jobs_dir.is_dir():
             return
         for p in self.jobs_dir.glob("job_*.json"):
-            try:
-                with file_lock(p):
-                    rec = json.loads(p.read_text(encoding="utf-8"))
-                    if isinstance(rec, dict) and rec.get("status") == "running":
-                        rec["status"] = "interrupted_by_restart"
-                        rec["finished_at"] = now_utc()
-                        rec["error"] = "process_restarted_while_running"
-                        atomic_write_json(p, rec, mode=0o600)
-            except (OSError, ValueError):
-                continue
+            self._reconcile_job_file(p)
 
     def _job_path(self, job_id: str) -> Path:
         return self.jobs_dir / f"{validate_identifier(job_id, 'job_id')}.json"
@@ -191,17 +197,23 @@ class JobManager:
 
     def _reserve_slot(self, program: str, kind: str, meta: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
-            existing = self._active_by_program.get(program)
-            if existing:
+            if existing := self._active_by_program.get(program):
                 raise RailViolation("job_already_running", f"Program {program} already has active job {existing}.")
-            job_id = f"job_{secrets.token_hex(8)}"
-            rec = {
-                "job_id": job_id, "program": program, "kind": kind, "status": "running",
-                "started_at": now_utc(), "finished_at": None, "meta": meta, "results": [], "error": "",
-            }
-            atomic_write_json(self._job_path(job_id), rec, mode=0o600)
-            self._active_by_program[program] = job_id
-            return rec
+            self.jobs_dir.mkdir(parents=True, exist_ok=True)
+            with file_lock(self.jobs_dir / f".slot_{program}"):
+                for p in self.jobs_dir.glob("job_*.json"):
+                    disk_rec = self._reconcile_job_file(p)
+                    if disk_rec and disk_rec.get("program") == program and disk_rec.get("status") == "running":
+                        raise RailViolation("job_already_running", f"Program {program} already has active job {disk_rec.get('job_id')}.")
+                job_id = f"job_{secrets.token_hex(8)}"
+                rec = {
+                    "job_id": job_id, "program": program, "kind": kind, "status": "running",
+                    "owner_pid": os.getpid(), "owner_start_ticks": proc_start_ticks(os.getpid()),
+                    "started_at": now_utc(), "finished_at": None, "meta": meta, "results": [], "error": "",
+                }
+                atomic_write_json(self._job_path(job_id), rec, mode=0o600)
+                self._active_by_program[program] = job_id
+                return rec
 
     def _release_slot(self, program: str, job_id: str) -> None:
         with self._lock:
@@ -213,10 +225,7 @@ class JobManager:
             p = self._job_path(job_id)
             with file_lock(p):
                 rec = json.loads(p.read_text(encoding="utf-8"))
-                rec["status"] = status
-                rec["finished_at"] = now_utc()
-                rec["results"] = results
-                rec["error"] = error[:400]
+                rec.update({"status": status, "finished_at": now_utc(), "results": results, "error": error[:400]})
                 atomic_write_json(p, rec, mode=0o600)
         finally:
             self._release_slot(program, job_id)

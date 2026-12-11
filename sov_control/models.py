@@ -360,3 +360,18 @@ def resolve_oracle_amendment_in_file(
             "contract_version": int(contract.get("version") or 1),
             "remaining_pending_amendments": len(remaining), "reviewed_at": reviewed_at,
         }
+
+
+def proc_start_ticks(pid: int) -> int | None:
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="ascii", errors="ignore")
+        idx = raw.rfind(")")
+        parts = raw[idx + 2 :].split() if idx >= 0 else []
+        return int(parts[19]) if len(parts) > 19 and parts[0] != "Z" else None
+    except (OSError, ValueError):
+        return None
+
+
+def owner_alive(rec: dict[str, Any]) -> bool:
+    pid, expected = rec.get("owner_pid"), rec.get("owner_start_ticks")
+    return isinstance(pid, int) and pid > 0 and isinstance(expected, int) and proc_start_ticks(pid) == expected
