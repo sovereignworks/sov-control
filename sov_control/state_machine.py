@@ -96,13 +96,13 @@ class ControlPlane(BlueprintPillarMixin):
         if cur not in allowed:
             raise RailViolation("invalid_phase_transition", f"Action '{action}' is blocked in phase '{cur}'. Required phase: {' or '.join(allowed)}.", current_phase=cur, allowed_next_actions=PHASE_ALLOWED_ACTIONS.get(cur, ()))
 
-    def _require_program_sprint(self, code: str, sprint_id: str, *, required_status: str | None = None) -> dict[str, Any]:
+    def _require_program_sprint(self, code: str, sprint_id: str, *, required_status: str | tuple[str, ...] | None = None) -> dict[str, Any]:
         sprints = self.agile.rpc("list_sprints", program_code=code) or []
         sprint = next((s for s in sprints if isinstance(s, dict) and str(s.get("id")) == sprint_id), None)
         if sprint is None:
             raise RailViolation("sprint_not_in_program", f"Sprint {sprint_id} does not belong to program {code}.")
         st = str(sprint.get("status") or "").lower()
-        if required_status and st != required_status:
+        if required_status and st not in ((required_status,) if isinstance(required_status, str) else required_status):
             raise RailViolation("invalid_sprint_status", f"Sprint {sprint_id} must be '{required_status}' (is '{st}').")
         return sprint
 
@@ -448,6 +448,18 @@ class ControlPlane(BlueprintPillarMixin):
         append_audit_jsonl(self.audit_path, {"event": "confirm_approval", "approval_id": approval_id, "kind": kind, "decision": dec, "reviewer": reviewer.strip(), "authenticated_principal": principal, "confirmation_mode": mode, "program": code})
         return result
 
+    def _verify_sprint_pillars(self, code: str, prog: dict[str, Any], rec: dict[str, Any]) -> None:
+        pillar_status = self._evaluate_pillar_status(code, prog, strict=True)
+        if not pillar_status["required"]:
+            return
+        if not pillar_status["all_approved"]:
+            raise RailViolation(
+                "missing_pillar_approvals",
+                f"Whole-App pillar sign-off is missing or stale: {', '.join(pillar_status['missing_or_stale'])}.",
+            )
+        if not isinstance(rec.get("pillar_digests"), dict) or rec["pillar_digests"] != {pk: info["current_digest"] for pk, info in pillar_status["pillars"].items()}:
+            raise RailViolation("pillar_approvals_changed", "Whole-App blueprint/functionality/architecture changed since sprint approval was requested.")
+
     def _execute_sprint_start(self, rec: dict[str, Any], *, reviewer: str, note: str) -> dict[str, Any]:
         code, sid = str(rec["program"]), str(rec["sprint_id"])
         p = self._prog_path(code)
@@ -456,7 +468,7 @@ class ControlPlane(BlueprintPillarMixin):
             self._assert_phase(prog, (PHASE_PRE_SPRINT,), "confirm_sprint_start")
             if prog.get("current_sprint_id") != sid:
                 raise RailViolation("sprint_changed_since_request", "Active preview sprint changed; re-request approval.")
-            self._require_program_sprint(code, sid, required_status="planned")
+            sprint = self._require_program_sprint(code, sid, required_status=("planned", "active"))
             if self.gallery.sha256_of(str(rec["pre_sprint_html"])) != rec["pre_sprint_html_sha256"]:
                 raise RailViolation("pre_sprint_html_tampered", "Pre-Sprint HTML5 Explainer changed since approval was requested.")
             csum = self.contracts.read_summary(str(prog.get("oracle_contract_path") or ""))
@@ -465,19 +477,10 @@ class ControlPlane(BlueprintPillarMixin):
             stories = self._check_sprint_lint(sid)
             if self._story_set_digest(stories) != rec["story_set_sha256"]:
                 raise RailViolation("story_set_changed", "Sprint stories changed since approval was requested; re-review required.")
-            pillar_status = self._evaluate_pillar_status(code, prog, strict=True)
-            if pillar_status["required"]:
-                if not pillar_status["all_approved"]:
-                    raise RailViolation(
-                        "missing_pillar_approvals",
-                        f"Whole-App pillar sign-off is missing or stale: {', '.join(pillar_status['missing_or_stale'])}.",
-                    )
-                pinned_pillars = rec.get("pillar_digests")
-                live_pillars = {pk: info["current_digest"] for pk, info in pillar_status["pillars"].items()}
-                if not isinstance(pinned_pillars, dict) or pinned_pillars != live_pillars:
-                    raise RailViolation("pillar_approvals_changed", "Whole-App blueprint/functionality/architecture changed since sprint approval was requested.")
-            self.agile_human.rpc("sign_approval", program_code=code, artifact_kind="sprint", artifact_id=sid, outcome="approved", verbatim_quote=note[:300])
-            self.agile_human.rpc("start_sprint", sprint_id=sid)
+            self._verify_sprint_pillars(code, prog, rec)
+            if str(sprint.get("status") or "").lower() == "planned":
+                self.agile_human.rpc("sign_approval", program_code=code, artifact_kind="sprint", artifact_id=sid, outcome="approved", verbatim_quote=note[:300])
+                self.agile_human.rpc("start_sprint", sprint_id=sid)
             prog["phase"] = PHASE_RUNNING
             prog["updated_at"] = now_utc()
             atomic_write_json(p, prog)
