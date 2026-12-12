@@ -15,6 +15,52 @@ from .models import RailViolation, atomic_write_json, now_utc, validate_identifi
 InitOracleHook = Callable[[dict[str, Any], Path, Path], dict[str, Any]]
 AfterActionHook = Callable[[Path, str, Path | None, Path, Path | None], dict[str, Any]]
 SprintStartHook = Callable[[str, str, Path], None]
+DEFAULT_BINDINGS_DIR = Path("/var/lib/sovworks/control/bindings")
+
+
+def write_execution_binding(
+    bindings_dir: Path,
+    loop_instance: str,
+    *,
+    program: str,
+    sprint_id: str,
+    contract_path: Path,
+    contract_sha256: str = "",
+    story_set_sha256: str = "",
+    approved_by: str = "",
+) -> Path:
+    """Atomically write the immutable approved sprint execution binding consumed by sov-run-loop/qa_runner."""
+    inst = validate_loop_instance(loop_instance)
+    dest = bindings_dir.resolve() / f"{inst}.json"
+    record = {
+        "schema_version": "sov.sprint.binding@1",
+        "loop_instance": inst,
+        "program": program,
+        "sprint_id": sprint_id,
+        "oracle_contract_path": str(contract_path.resolve()),
+        "oracle_contract_sha256": contract_sha256,
+        "story_set_sha256": story_set_sha256,
+        "approved_by": approved_by,
+        "bound_at": now_utc(),
+    }
+    atomic_write_json(dest, record, mode=0o644)
+    return dest
+
+
+def persist_program_binding(
+    state_dir: Path, prog_path: Path, prog: dict[str, Any], *, code: str, sid: str, cpath: Path,
+    contract_sha256: str, story_set_sha256: str, approved_by: str,
+) -> tuple[str, Path]:
+    loop_inst = str(prog.get("loop_instance") or code.lower())
+    bpath = write_execution_binding(
+        state_dir / "bindings", loop_inst, program=code, sprint_id=sid, contract_path=cpath,
+        contract_sha256=contract_sha256, story_set_sha256=story_set_sha256, approved_by=approved_by,
+    )
+    prog["execution_binding_path"] = str(bpath)
+    if story_set_sha256:
+        prog["approved_story_set_sha256"] = story_set_sha256
+    atomic_write_json(prog_path, prog)
+    return loop_inst, bpath
 
 
 def _parse_last_json(stdout: str, code: str) -> dict[str, Any]:
@@ -86,14 +132,24 @@ def default_after_action(
     return {"evaluate": eval_payload, "after_action": _parse_last_json(aa_proc.stdout, "after_action_invalid_output")}
 
 
-def trigger_systemd_loop(loop_instance: str, sprint_id: str, contract_path: Path) -> None:
-    """Default production hook: starts sovworks-loop@<instance>.service and raises on non-zero exit."""
+def trigger_systemd_loop(
+    loop_instance: str,
+    sprint_id: str,
+    contract_path: Path,
+    *,
+    bindings_dir: Path | None = None,
+) -> None:
+    """Default production hook: ensures binding exists on disk, then starts sovworks-loop@<instance>.service."""
     inst = validate_loop_instance(loop_instance)
+    bdir = (bindings_dir or DEFAULT_BINDINGS_DIR).resolve()
+    bpath = bdir / f"{inst}.json"
+    if not bpath.is_file():
+        write_execution_binding(bdir, inst, program=inst.upper(), sprint_id=sprint_id, contract_path=contract_path)
     unit = f"sovworks-loop@{inst}.service"
     proc = subprocess.run(["systemctl", "start", "--no-block", unit], check=False, capture_output=True, text=True, timeout=15)
     if proc.returncode != 0:
         raise RuntimeError(f"systemctl_start_failed:{unit}:{(proc.stderr or proc.stdout).strip()[:200]}")
-    print(f"[sov-control] triggered {unit} for sprint {sprint_id} ({contract_path.name})", file=sys.stderr)
+    print(f"[sov-control] triggered {unit} for bound sprint {sprint_id} ({bpath})", file=sys.stderr)
 
 
 class ApprovalStore:
