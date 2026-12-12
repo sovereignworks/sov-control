@@ -15,6 +15,7 @@ from .hooks import (
     SprintStartHook,
     default_after_action,
     default_init_oracle,
+    persist_program_binding,
 )
 from .models import (
     PHASE_AFTER_ACTION,
@@ -483,9 +484,12 @@ class ControlPlane(BlueprintPillarMixin):
                 self.agile_human.rpc("start_sprint", sprint_id=sid)
             prog["phase"] = PHASE_RUNNING
             prog["updated_at"] = now_utc()
-            atomic_write_json(p, prog)
-            loop_inst = str(prog.get("loop_instance") or code.lower())
             cpath = Path(str(prog["oracle_contract_path"]))
+            loop_inst, bpath = persist_program_binding(
+                self.state_dir, p, prog, code=code, sid=sid, cpath=cpath,
+                contract_sha256=str(rec["oracle_contract_sha256"]),
+                story_set_sha256=str(rec["story_set_sha256"]), approved_by=reviewer,
+            )
 
         loop_warning = ""
         if self.sprint_start_hook is not None:
@@ -493,7 +497,7 @@ class ControlPlane(BlueprintPillarMixin):
                 self.sprint_start_hook(loop_inst, sid, cpath)
             except Exception as exc:  # noqa: BLE001
                 loop_warning = str(exc)[:300]
-        return {"ok": True, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING, "approved_by": reviewer, "loop_trigger_warning": loop_warning}
+        return {"ok": True, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING, "approved_by": reviewer, "execution_binding_path": str(bpath), "loop_trigger_warning": loop_warning}
 
     def resume_paused_sprint(self, *, scope: str, principal: str, program: str, reason: str) -> dict[str, Any]:
         """Resume a paused active sprint in SPRINT_RUNNING (or retry a failed loop trigger) after verifying contract state."""
@@ -524,8 +528,12 @@ class ControlPlane(BlueprintPillarMixin):
                 raise RailViolation("invalid_sprint_status", f"Sprint {sid} is {cur_status!r}, expected 'paused'.")
             if cur_status == "paused":
                 self.agile_human.rpc("resume_sprint", sprint_id=sid, reason=delegated_reason[:300])
-            loop_inst = str(prog.get("loop_instance") or code.lower())
             cpath = Path(str(csum["path"]))
+            loop_inst, _ = persist_program_binding(
+                self.state_dir, p, prog, code=code, sid=sid, cpath=cpath,
+                contract_sha256=str(csum.get("sha256", "")),
+                story_set_sha256=str(prog.get("approved_story_set_sha256", "")), approved_by=principal,
+            )
 
         loop_warning = ""
         if self.sprint_start_hook is not None:
