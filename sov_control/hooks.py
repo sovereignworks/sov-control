@@ -132,6 +132,20 @@ def default_after_action(
     return {"evaluate": eval_payload, "after_action": _parse_last_json(aa_proc.stdout, "after_action_invalid_output")}
 
 
+def _binding_matches(bpath: Path, sprint_id: str, contract_path: Path) -> bool:
+    if not bpath.is_file():
+        return False
+    try:
+        cur = json.loads(bpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return (
+        isinstance(cur, dict)
+        and cur.get("sprint_id") == sprint_id
+        and cur.get("oracle_contract_path") == str(contract_path.resolve())
+    )
+
+
 def trigger_systemd_loop(
     loop_instance: str,
     sprint_id: str,
@@ -139,11 +153,11 @@ def trigger_systemd_loop(
     *,
     bindings_dir: Path | None = None,
 ) -> None:
-    """Default production hook: ensures binding exists on disk, then starts sovworks-loop@<instance>.service."""
+    """Default production hook: ensures matching binding exists on disk, then starts sovworks-loop@<instance>.service."""
     inst = validate_loop_instance(loop_instance)
     bdir = (bindings_dir or DEFAULT_BINDINGS_DIR).resolve()
     bpath = bdir / f"{inst}.json"
-    if not bpath.is_file():
+    if not _binding_matches(bpath, sprint_id, contract_path):
         write_execution_binding(bdir, inst, program=inst.upper(), sprint_id=sprint_id, contract_path=contract_path)
     unit = f"sovworks-loop@{inst}.service"
     proc = subprocess.run(["systemctl", "start", "--no-block", unit], check=False, capture_output=True, text=True, timeout=15)

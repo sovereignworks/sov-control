@@ -91,9 +91,11 @@ def main(argv: list[str] | None = None) -> int:
     agile_human = AgileRPCClient(args.agile_url, load_secret_file(Path(args.agile_human_token_file)))
     contracts = ContractInspector(Path(args.oracles_dir), evidence_dir=Path(args.evidence_dir))
     gallery = BundleGallery(Path(args.bundles_dir), args.gallery_base_url)
+    state_dir = Path(args.state_dir)
     control = ControlPlane(
-        state_dir=Path(args.state_dir), agile=agile, agile_human=agile_human,
-        contracts=contracts, gallery=gallery, sprint_start_hook=trigger_systemd_loop,
+        state_dir=state_dir, agile=agile, agile_human=agile_human,
+        contracts=contracts, gallery=gallery,
+        sprint_start_hook=lambda inst, sid, cpath: trigger_systemd_loop(inst, sid, cpath, bindings_dir=state_dir / "bindings"),
         allow_cockpit_confirm=bool(args.allow_cockpit_confirm),
     )
     wf_backend = (
