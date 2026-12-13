@@ -166,6 +166,78 @@ class TestExamP1Regressions(unittest.TestCase):
             self.assertEqual(rec["owner_pid"], os.getpid())
             self.assertIsInstance(rec["owner_start_ticks"], int)
 
+    def test_initial_loop_trigger_failure_persists_state_and_allows_immediate_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            agile, control, _jobs, _started_hooks, _cu, _gu, odir, bdir, *_ = build_test_env(self, td)
+            agile.visions.append({"id": "v1"})
+            agile.mvps.append({"id": "m1"})
+            agile.sprints.append({"id": "sp-retry", "program_code": "RETRY", "status": "planned"})
+            agile.stories["sp-retry"] = [{"id": "st-r1", "title": "RETRY-01: Test retry", "body": "AC", "status": "backlog"}]
+            cpath = odir / "retry__sp-retry.json"
+            atomic_write_json(
+                cpath,
+                {"version": 1, "program": "RETRY", "sprint_id": "sp-retry", "oracles": [{"id": "O1", "status": "active"}], "amendments": [], "evaluations": []},
+            )
+            (bdir / "retry__sp-retry-pre.html").write_text("<h1>Pre</h1>", encoding="utf-8")
+            control.sync_program_state(
+                scope="human",
+                program="RETRY",
+                repo_slug="demo",
+                uat_url="http://127.0.0.1:9",
+                sprint_id="sp-retry",
+                oracle_contract_path=str(cpath),
+                pre_sprint_html="retry__sp-retry-pre.html",
+            )
+            req = control.request_sprint_approval(program="RETRY", sprint_id="sp-retry")
+            self.assertTrue(req["ok"])
+
+            calls = {"count": 0}
+
+            def _flaky_hook(_loop_inst: str, _sid: str, _cpath: Path) -> None:
+                calls["count"] += 1
+                if calls["count"] == 1:
+                    raise RuntimeError("systemd_unit_failed_to_start")
+
+            control.sprint_start_hook = _flaky_hook
+
+            # First confirm: Agile sprint starts, but launcher hook fails.
+            first = control.confirm_approval(
+                scope="human",
+                principal="mark",
+                approval_id=req["approval_id"],
+                decision="approve",
+                reviewer="mark",
+                note="initial start",
+            )
+            self.assertTrue(first["ok"])
+            self.assertFalse(first["loop_launched"])
+            self.assertIn("systemd_unit_failed_to_start", first["loop_trigger_warning"])
+            self.assertEqual(agile.started_sprints, ["sp-retry"])
+
+            # Program state must persist the failed launch status & warning for operator visibility and retry.
+            state = control.get_program_state("RETRY")
+            self.assertEqual(state["loop_launch_status"], "failed")
+            self.assertIn("systemd_unit_failed_to_start", state["last_loop_trigger_warning"])
+
+            # Retrying via resume_paused_sprint must succeed immediately without re-starting or resuming in Agile.
+            retried = control.resume_paused_sprint(
+                scope="human",
+                principal="mark",
+                program="RETRY",
+                reason="retry launcher",
+            )
+            self.assertTrue(retried["ok"])
+            self.assertTrue(retried["retrying_trigger"])
+            self.assertTrue(retried["loop_launched"])
+            self.assertEqual(retried["loop_trigger_warning"], "")
+            self.assertEqual(calls["count"], 2)
+            self.assertEqual(agile.started_sprints, ["sp-retry"])
+            self.assertEqual(agile.sprints[0]["status"], "active")
+
+            state_after = control.get_program_state("RETRY")
+            self.assertEqual(state_after["loop_launch_status"], "launched")
+            self.assertEqual(state_after["last_loop_trigger_warning"], "")
+
 
 if __name__ == "__main__":
     unittest.main()
