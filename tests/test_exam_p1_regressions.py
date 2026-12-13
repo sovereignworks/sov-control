@@ -196,11 +196,11 @@ class TestExamP1Regressions(unittest.TestCase):
             def _flaky_hook(_loop_inst: str, _sid: str, _cpath: Path) -> None:
                 calls["count"] += 1
                 if calls["count"] == 1:
-                    raise RuntimeError("systemd_unit_failed_to_start")
+                    raise TimeoutError()
 
             control.sprint_start_hook = _flaky_hook
 
-            # First confirm: Agile sprint starts, but launcher hook fails.
+            # First confirm: Agile sprint starts, but launcher hook fails (even with empty exception message).
             first = control.confirm_approval(
                 scope="human",
                 principal="mark",
@@ -211,13 +211,13 @@ class TestExamP1Regressions(unittest.TestCase):
             )
             self.assertTrue(first["ok"])
             self.assertFalse(first["loop_launched"])
-            self.assertIn("systemd_unit_failed_to_start", first["loop_trigger_warning"])
+            self.assertEqual(first["loop_trigger_warning"], "TimeoutError")
             self.assertEqual(agile.started_sprints, ["sp-retry"])
 
             # Program state must persist the failed launch status & warning for operator visibility and retry.
             state = control.get_program_state("RETRY")
             self.assertEqual(state["loop_launch_status"], "failed")
-            self.assertIn("systemd_unit_failed_to_start", state["last_loop_trigger_warning"])
+            self.assertEqual(state["last_loop_trigger_warning"], "TimeoutError")
 
             # Retrying via resume_paused_sprint must succeed immediately without re-starting or resuming in Agile.
             retried = control.resume_paused_sprint(

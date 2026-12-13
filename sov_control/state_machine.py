@@ -498,7 +498,7 @@ class ControlPlane(BlueprintPillarMixin):
             try:
                 self.sprint_start_hook(loop_inst, sid, cpath)
             except Exception as exc:  # noqa: BLE001
-                loop_warning = str(exc)[:300]
+                loop_warning = (str(exc).strip() or type(exc).__name__)[:300]
         with file_lock(p):
             prog2 = self._require_program(code)
             prog2["last_loop_trigger_warning"] = loop_warning
@@ -535,7 +535,9 @@ class ControlPlane(BlueprintPillarMixin):
                 raise RailViolation("unresolved_oracle_amendments", "Resolve pending Living Oracle amendments before resuming the sprint.")
             sprint = self._require_program_sprint(code, sid)
             cur_status = str(sprint.get("status") or "")
-            retrying_trigger = cur_status == "active" and bool(prog.get("last_loop_trigger_warning"))
+            retrying_trigger = cur_status == "active" and (
+                prog.get("loop_launch_status") == "failed" or bool(prog.get("last_loop_trigger_warning"))
+            )
             if cur_status != "paused" and not retrying_trigger:
                 raise RailViolation("invalid_sprint_status", f"Sprint {sid} is {cur_status!r}, expected 'paused'.")
             if cur_status == "paused":
@@ -552,7 +554,7 @@ class ControlPlane(BlueprintPillarMixin):
             try:
                 self.sprint_start_hook(loop_inst, sid, cpath)
             except Exception as exc:  # noqa: BLE001
-                loop_warning = str(exc)[:300]
+                loop_warning = (str(exc).strip() or type(exc).__name__)[:300]
         with file_lock(p):
             prog2 = self._require_program(code)
             prog2["last_loop_trigger_warning"] = loop_warning
