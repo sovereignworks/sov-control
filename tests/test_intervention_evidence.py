@@ -32,28 +32,45 @@ class _FakeAgile:
 
 
 class TestInterventionEvidence(unittest.TestCase):
-    def test_record_intervention_evidence_matches_paused_story_id(self) -> None:
+    def test_record_intervention_evidence_exact_token_match_and_rpc_failure_returns_none(self) -> None:
         agile = _FakeAgile(
-            [{"id": "st-done", "status": "verified"}, {"id": "st-broken", "status": "in_review"}],
-            pause_reason="oracle_failed:st-broken",
+            [{"id": "st-1", "status": "verified"}, {"id": "st-10", "status": "in_review"}],
+            pause_reason="oracle_failed:st-10",
         )
         sid = record_intervention_evidence(
             agile,
-            sprint={"id": "sp-1", "pause_reason": "oracle_failed:st-broken"},
+            sprint={"id": "sp-1", "pause_reason": "oracle_failed:st-10"},
             sprint_id="sp-1",
             actor_id="markcromwell",
             mode="human_direct",
             reason="Fixed UAT config and resuming",
         )
-        self.assertEqual(sid, "st-broken")
+        self.assertEqual(sid, "st-10")
         ev_calls = [kw for op, kw in agile.calls if op == "record_evidence"]
         self.assertEqual(len(ev_calls), 1)
         self.assertEqual(ev_calls[0]["kind"], "intervention")
-        self.assertEqual(ev_calls[0]["story_id"], "st-broken")
+        self.assertEqual(ev_calls[0]["story_id"], "st-10")
         payload = json.loads(ev_calls[0]["summary"])
         self.assertEqual(payload["sprint_id"], "sp-1")
         self.assertEqual(payload["actor_id"], "markcromwell")
         self.assertEqual(payload["mode"], "human_direct")
+
+        class _FailingAgile(_FakeAgile):
+            def rpc(self, op: str, **kw: Any) -> Any:
+                if op == "record_evidence":
+                    raise RuntimeError("agile_down")
+                return super().rpc(op, **kw)
+
+        self.assertIsNone(
+            record_intervention_evidence(
+                _FailingAgile([{"id": "st-10", "status": "in_review"}], pause_reason="oracle_failed:st-10"),
+                sprint={"id": "sp-1", "pause_reason": "oracle_failed:st-10"},
+                sprint_id="sp-1",
+                actor_id="markcromwell",
+                mode="human_direct",
+                reason="retry",
+            )
+        )
 
     def test_resume_paused_sprint_persists_intervention_evidence_and_audit(self) -> None:
         with tempfile.TemporaryDirectory() as td:

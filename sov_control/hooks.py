@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import subprocess
 import sys
@@ -123,8 +124,8 @@ def record_intervention_evidence(
     story_ids = [str(s["id"]) for s in stories if isinstance(s, dict) and s.get("id")]
     if not story_ids:
         return None
-    pause_reason = str(sprint.get("pause_reason") or "")
-    target_sid = next((sid for sid in story_ids if sid in pause_reason), "")
+    pause_tokens = set(re.split(r"[:\s,;()]+", str(sprint.get("pause_reason") or "")))
+    target_sid = next((sid for sid in story_ids if sid in pause_tokens), "")
     if not target_sid:
         target_sid = next(
             (str(s["id"]) for s in stories if isinstance(s, dict) and s.get("id") and s.get("status") not in ("verified", "done")),
@@ -137,7 +138,7 @@ def record_intervention_evidence(
     try:
         agile.rpc("record_evidence", story_id=target_sid, kind="intervention", passed=True, summary=summary)
     except Exception:  # noqa: BLE001
-        return target_sid
+        return None
     return target_sid
 
 
