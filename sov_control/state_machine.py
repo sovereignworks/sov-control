@@ -511,6 +511,12 @@ class ControlPlane(BlueprintPillarMixin):
             "loop_launched": not bool(loop_warning), "loop_trigger_warning": loop_warning,
         }
 
+    @staticmethod
+    def _can_retry_trigger(cur_status: str, prog: dict[str, Any]) -> bool:
+        return cur_status == "active" and (
+            prog.get("loop_launch_status") == "failed" or bool(prog.get("last_loop_trigger_warning"))
+        )
+
     def resume_paused_sprint(self, *, scope: str, principal: str, program: str, reason: str) -> dict[str, Any]:
         """Resume a paused active sprint in SPRINT_RUNNING (or retry a failed loop trigger) after verifying contract state."""
         if not self._can_confirm(scope):
@@ -535,9 +541,7 @@ class ControlPlane(BlueprintPillarMixin):
                 raise RailViolation("unresolved_oracle_amendments", "Resolve pending Living Oracle amendments before resuming the sprint.")
             sprint = self._require_program_sprint(code, sid)
             cur_status = str(sprint.get("status") or "")
-            retrying_trigger = cur_status == "active" and (
-                prog.get("loop_launch_status") == "failed" or bool(prog.get("last_loop_trigger_warning"))
-            )
+            retrying_trigger = self._can_retry_trigger(cur_status, prog)
             if cur_status != "paused" and not retrying_trigger:
                 raise RailViolation("invalid_sprint_status", f"Sprint {sid} is {cur_status!r}, expected 'paused'.")
             if cur_status == "paused":
