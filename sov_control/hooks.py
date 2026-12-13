@@ -10,7 +10,14 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .models import RailViolation, atomic_write_json, now_utc, validate_identifier, validate_loop_instance
+from .models import (
+    RailViolation,
+    atomic_write_json,
+    now_utc,
+    validate_execution_mode,
+    validate_identifier,
+    validate_loop_instance,
+)
 
 InitOracleHook = Callable[[dict[str, Any], Path, Path], dict[str, Any]]
 AfterActionHook = Callable[[Path, str, Path | None, Path, Path | None], dict[str, Any]]
@@ -28,9 +35,12 @@ def write_execution_binding(
     contract_sha256: str = "",
     story_set_sha256: str = "",
     approved_by: str = "",
+    execution_mode: str = "autonomous_sprint",
+    stop_before_merge: bool = False,
 ) -> Path:
     """Atomically write the immutable approved sprint execution binding consumed by sov-run-loop/qa_runner."""
     inst = validate_loop_instance(loop_instance)
+    mode = validate_execution_mode(execution_mode)
     dest = bindings_dir.resolve() / f"{inst}.json"
     record = {
         "schema_version": "sov.sprint.binding@1",
@@ -41,6 +51,8 @@ def write_execution_binding(
         "oracle_contract_sha256": contract_sha256,
         "story_set_sha256": story_set_sha256,
         "approved_by": approved_by,
+        "execution_mode": mode,
+        "stop_before_merge": bool(stop_before_merge),
         "bound_at": now_utc(),
     }
     atomic_write_json(dest, record, mode=0o644)
@@ -50,13 +62,19 @@ def write_execution_binding(
 def persist_program_binding(
     state_dir: Path, prog_path: Path, prog: dict[str, Any], *, code: str, sid: str, cpath: Path,
     contract_sha256: str, story_set_sha256: str, approved_by: str,
+    execution_mode: str | None = None, stop_before_merge: bool | None = None,
 ) -> tuple[str, Path]:
     loop_inst = str(prog.get("loop_instance") or code.lower())
+    mode = validate_execution_mode(execution_mode if execution_mode is not None else prog.get("execution_mode"))
+    stop_flag = bool(stop_before_merge if stop_before_merge is not None else prog.get("stop_before_merge", False))
     bpath = write_execution_binding(
         state_dir / "bindings", loop_inst, program=code, sprint_id=sid, contract_path=cpath,
         contract_sha256=contract_sha256, story_set_sha256=story_set_sha256, approved_by=approved_by,
+        execution_mode=mode, stop_before_merge=stop_flag,
     )
     prog["execution_binding_path"] = str(bpath)
+    prog["execution_mode"] = mode
+    prog["stop_before_merge"] = stop_flag
     if story_set_sha256:
         prog["approved_story_set_sha256"] = story_set_sha256
     atomic_write_json(prog_path, prog)

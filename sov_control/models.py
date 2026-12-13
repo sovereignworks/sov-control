@@ -39,6 +39,7 @@ BLUEPRINT_ALLOWED_PHASES: tuple[str, ...] = (
     PHASE_REEVAL_DONE,
 )
 APPROVAL_PILLARS: tuple[str, ...] = ("functionality", "gui", "architecture")
+EXECUTION_MODES: tuple[str, ...] = ("autonomous_sprint", "architect_direct")
 PILLAR_SIGNOFF_PHASES: tuple[str, ...] = BLUEPRINT_ALLOWED_PHASES
 DEFAULT_BLUEPRINT_FAMILY = "google"
 DEFAULT_BLUEPRINT_MODEL = "gemini-4-neon-high"
@@ -137,6 +138,13 @@ def validate_loop_instance(name: str) -> str:
     cleaned = str(name or "").strip().lower()
     if not _LOOP_RE.match(cleaned):
         raise RailViolation("invalid_loop_instance", f"Invalid loop instance: {name!r}")
+    return cleaned
+
+
+def validate_execution_mode(mode: str | None) -> str:
+    cleaned = str(mode or "autonomous_sprint").strip()
+    if cleaned not in EXECUTION_MODES:
+        raise RailViolation("invalid_execution_mode", f"Invalid execution_mode: {mode!r}")
     return cleaned
 
 
