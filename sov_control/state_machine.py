@@ -35,6 +35,7 @@ from .models import (
     now_utc,
     resolve_oracle_amendment_in_file,
     validate_bundle_name,
+    validate_execution_mode,
     validate_identifier,
     validate_loop_instance,
     validate_program_code,
@@ -316,9 +317,17 @@ class ControlPlane(BlueprintPillarMixin):
         append_audit_jsonl(self.audit_path, {"event": "generate_pre_sprint_preview", "program": code, "sprint_id": sid, "html": html_name})
         return self.get_program_state(code)
 
-    def request_sprint_approval(self, *, program: str, sprint_id: str, summary: str = "") -> dict[str, Any]:
-        """Cockpit-scoped proposal pinning HTML, contract, and story-set SHA-256 digests."""
-        code, sid = validate_program_code(program), validate_identifier(sprint_id, "sprint_id")
+    def request_sprint_approval(
+        self,
+        *,
+        program: str,
+        sprint_id: str,
+        summary: str = "",
+        execution_mode: str | None = None,
+        stop_before_merge: bool = False,
+    ) -> dict[str, Any]:
+        """Cockpit-scoped proposal pinning HTML, contract, execution mode, and story-set SHA-256 digests."""
+        code, sid, mode = validate_program_code(program), validate_identifier(sprint_id, "sprint_id"), validate_execution_mode(execution_mode)
         prog = self._require_program(code)
         self._assert_phase(prog, (PHASE_PRE_SPRINT,), "request_sprint_approval")
         if prog.get("current_sprint_id") != sid:
@@ -355,6 +364,7 @@ class ControlPlane(BlueprintPillarMixin):
             "pre_sprint_html_sha256": pre_sha, "oracle_contract_path": csum["path"],
             "oracle_contract_sha256": csum["sha256"], "contract_version": csum["version"],
             "story_count": len(stories), "story_set_sha256": story_digest,
+            "execution_mode": mode, "stop_before_merge": bool(stop_before_merge),
         }
         if pillar_status["required"]:
             approval_payload["pillar_digests"] = {p: info["current_digest"] for p, info in pillar_status["pillars"].items()}
@@ -491,6 +501,8 @@ class ControlPlane(BlueprintPillarMixin):
                 self.state_dir, p, prog, code=code, sid=sid, cpath=cpath,
                 contract_sha256=str(rec["oracle_contract_sha256"]),
                 story_set_sha256=str(rec["story_set_sha256"]), approved_by=reviewer,
+                execution_mode=str(rec.get("execution_mode") or "autonomous_sprint"),
+                stop_before_merge=bool(rec.get("stop_before_merge", False)),
             )
 
         loop_warning = ""
