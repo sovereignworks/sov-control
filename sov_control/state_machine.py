@@ -16,6 +16,8 @@ from .hooks import (
     default_after_action,
     default_init_oracle,
     persist_program_binding,
+    record_intervention_evidence,
+    run_loop_trigger_and_save,
 )
 from .models import (
     PHASE_AFTER_ACTION,
@@ -505,18 +507,7 @@ class ControlPlane(BlueprintPillarMixin):
                 stop_before_merge=bool(rec.get("stop_before_merge", False)),
             )
 
-        loop_warning = ""
-        if self.sprint_start_hook is not None:
-            try:
-                self.sprint_start_hook(loop_inst, sid, cpath)
-            except Exception as exc:  # noqa: BLE001
-                loop_warning = (str(exc).strip() or type(exc).__name__)[:300]
-        with file_lock(p):
-            prog2 = self._require_program(code)
-            prog2["last_loop_trigger_warning"] = loop_warning
-            prog2["loop_launch_status"] = "failed" if loop_warning else "launched"
-            prog2["updated_at"] = now_utc()
-            atomic_write_json(p, prog2)
+        loop_warning = run_loop_trigger_and_save(self.sprint_start_hook, p, lambda: self._require_program(code), loop_inst, sid, cpath)
         return {
             "ok": True, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING,
             "approved_by": reviewer, "execution_binding_path": str(bpath),
@@ -565,22 +556,12 @@ class ControlPlane(BlueprintPillarMixin):
                 story_set_sha256=str(prog.get("approved_story_set_sha256", "")), approved_by=principal,
             )
 
-        loop_warning = ""
-        if self.sprint_start_hook is not None:
-            try:
-                self.sprint_start_hook(loop_inst, sid, cpath)
-            except Exception as exc:  # noqa: BLE001
-                loop_warning = (str(exc).strip() or type(exc).__name__)[:300]
-        with file_lock(p):
-            prog2 = self._require_program(code)
-            prog2["last_loop_trigger_warning"] = loop_warning
-            prog2["loop_launch_status"] = "failed" if loop_warning else "launched"
-            prog2["updated_at"] = now_utc()
-            atomic_write_json(p, prog2)
-        append_audit_jsonl(self.audit_path, {"event": "resume_paused_sprint", "program": code, "sprint_id": sid, "reason": delegated_reason[:300], "authenticated_principal": principal, "confirmation_mode": mode, "retrying_trigger": retrying_trigger, "loop_trigger_warning": loop_warning})
+        intervention_sid = record_intervention_evidence(self.agile_human, sprint=sprint, sprint_id=sid, actor_id=principal, mode=mode, reason=clean_reason)
+        loop_warning = run_loop_trigger_and_save(self.sprint_start_hook, p, lambda: self._require_program(code), loop_inst, sid, cpath)
+        append_audit_jsonl(self.audit_path, {"event": "resume_paused_sprint", "program": code, "sprint_id": sid, "story_id": intervention_sid, "reason": delegated_reason[:300], "authenticated_principal": principal, "confirmation_mode": mode, "retrying_trigger": retrying_trigger, "loop_trigger_warning": loop_warning})
         return {
             "ok": True, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING,
-            "resumed": True, "retrying_trigger": retrying_trigger,
+            "resumed": True, "retrying_trigger": retrying_trigger, "intervention_story_id": intervention_sid,
             "loop_launched": not bool(loop_warning), "loop_trigger_warning": loop_warning,
         }
 
