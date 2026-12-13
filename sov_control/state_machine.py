@@ -173,6 +173,8 @@ class ControlPlane(BlueprintPillarMixin):
             "all_pillars_approved": pillar_status["all_approved"],
             "pillar_approval_required": pillar_status["required"],
             "allowed_next_actions": list(PHASE_ALLOWED_ACTIONS.get(phase, ())), "bundle_urls": bundle_urls,
+            "loop_launch_status": str(prog.get("loop_launch_status") or ""),
+            "last_loop_trigger_warning": str(prog.get("last_loop_trigger_warning") or ""),
             "oracle_contract": contract_info, "updated_at": prog.get("updated_at"),
             "pending_oracle_amendments": (contract_info or {}).get("pending_amendments", []),
             "pending_approvals": [
@@ -496,8 +498,24 @@ class ControlPlane(BlueprintPillarMixin):
             try:
                 self.sprint_start_hook(loop_inst, sid, cpath)
             except Exception as exc:  # noqa: BLE001
-                loop_warning = str(exc)[:300]
-        return {"ok": True, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING, "approved_by": reviewer, "execution_binding_path": str(bpath), "loop_trigger_warning": loop_warning}
+                loop_warning = (str(exc).strip() or type(exc).__name__)[:300]
+        with file_lock(p):
+            prog2 = self._require_program(code)
+            prog2["last_loop_trigger_warning"] = loop_warning
+            prog2["loop_launch_status"] = "failed" if loop_warning else "launched"
+            prog2["updated_at"] = now_utc()
+            atomic_write_json(p, prog2)
+        return {
+            "ok": True, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING,
+            "approved_by": reviewer, "execution_binding_path": str(bpath),
+            "loop_launched": not bool(loop_warning), "loop_trigger_warning": loop_warning,
+        }
+
+    @staticmethod
+    def _can_retry_trigger(cur_status: str, prog: dict[str, Any]) -> bool:
+        return cur_status == "active" and (
+            prog.get("loop_launch_status") == "failed" or bool(prog.get("last_loop_trigger_warning"))
+        )
 
     def resume_paused_sprint(self, *, scope: str, principal: str, program: str, reason: str) -> dict[str, Any]:
         """Resume a paused active sprint in SPRINT_RUNNING (or retry a failed loop trigger) after verifying contract state."""
@@ -523,7 +541,7 @@ class ControlPlane(BlueprintPillarMixin):
                 raise RailViolation("unresolved_oracle_amendments", "Resolve pending Living Oracle amendments before resuming the sprint.")
             sprint = self._require_program_sprint(code, sid)
             cur_status = str(sprint.get("status") or "")
-            retrying_trigger = cur_status == "active" and bool(prog.get("last_loop_trigger_warning"))
+            retrying_trigger = self._can_retry_trigger(cur_status, prog)
             if cur_status != "paused" and not retrying_trigger:
                 raise RailViolation("invalid_sprint_status", f"Sprint {sid} is {cur_status!r}, expected 'paused'.")
             if cur_status == "paused":
@@ -540,14 +558,19 @@ class ControlPlane(BlueprintPillarMixin):
             try:
                 self.sprint_start_hook(loop_inst, sid, cpath)
             except Exception as exc:  # noqa: BLE001
-                loop_warning = str(exc)[:300]
+                loop_warning = (str(exc).strip() or type(exc).__name__)[:300]
         with file_lock(p):
             prog2 = self._require_program(code)
             prog2["last_loop_trigger_warning"] = loop_warning
+            prog2["loop_launch_status"] = "failed" if loop_warning else "launched"
             prog2["updated_at"] = now_utc()
             atomic_write_json(p, prog2)
         append_audit_jsonl(self.audit_path, {"event": "resume_paused_sprint", "program": code, "sprint_id": sid, "reason": delegated_reason[:300], "authenticated_principal": principal, "confirmation_mode": mode, "retrying_trigger": retrying_trigger, "loop_trigger_warning": loop_warning})
-        return {"ok": True, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING, "resumed": True, "retrying_trigger": retrying_trigger, "loop_trigger_warning": loop_warning}
+        return {
+            "ok": True, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING,
+            "resumed": True, "retrying_trigger": retrying_trigger,
+            "loop_launched": not bool(loop_warning), "loop_trigger_warning": loop_warning,
+        }
 
     def get_sprint_status(self, code: str) -> dict[str, Any]:
         prog_code = validate_program_code(code)
