@@ -47,19 +47,26 @@ def _load_trusted_deploy_toml(dep_raw: str, branch: str) -> tuple[str, str]:
     return str(dep_path.resolve()), hashlib.sha256(raw_bytes).hexdigest()
 
 
+def _validate_expires_at(expires_at: str) -> str:
+    exp_raw = str(expires_at or "").strip()
+    if exp_raw and datetime.fromisoformat(exp_raw) <= datetime.now(UTC):
+        raise RailViolation("binding_already_expired", f"expires_at must be in the future: {exp_raw!r}")
+    return exp_raw
+
+
 def validate_trial_isolation(
     *, base_branch: str = "main", deploy_config_path: str = "", uat_url: str = "",
-    allowed_uat_hosts: tuple[str, ...] = ("sov-apps", "127.0.0.1", "localhost"),
+    expires_at: str = "", allowed_uat_hosts: tuple[str, ...] = ("sov-apps", "127.0.0.1", "localhost"),
 ) -> dict[str, str]:
     """Validate optional per-sprint isolated base_branch + trusted host-side deploy config + disposable UAT."""
     branch = str(base_branch or "main").strip()
     if not _BRANCH_RE.match(branch) or ".." in branch or branch.endswith(("/", ".lock")):
         raise RailViolation("invalid_base_branch", f"Invalid base_branch: {branch!r}")
     clean_uat = validate_uat_url(uat_url, _ISOLATED_UAT_HOSTS if branch != "main" else allowed_uat_hosts) if str(uat_url or "").strip() else ""
-    dep_raw = str(deploy_config_path or "").strip()
+    dep_raw, exp_raw = str(deploy_config_path or "").strip(), _validate_expires_at(expires_at)
     if branch != "main" and (not dep_raw or not clean_uat):
         raise RailViolation("isolated_trial_incomplete", "Non-main base_branch requires both trusted deploy_config_path and disposable uat_url.")
-    out: dict[str, str] = {"base_branch": branch, **({"uat_url": clean_uat} if clean_uat else {})}
+    out: dict[str, str] = {"base_branch": branch, **({"uat_url": clean_uat} if clean_uat else {}), **({"expires_at": exp_raw} if exp_raw else {})}
     if dep_raw:
         out["deploy_config_path"], out["deploy_config_sha256"] = _load_trusted_deploy_toml(dep_raw, branch)
     return out
@@ -96,6 +103,7 @@ def write_execution_binding(
     deploy_config_path: str = "",
     deploy_config_sha256: str = "",
     uat_url: str = "",
+    expires_at: str = "",
 ) -> Path:
     """Atomically write the immutable approved sprint execution binding consumed by sov-run-loop/qa_runner."""
     inst = validate_loop_instance(loop_instance)
@@ -116,6 +124,7 @@ def write_execution_binding(
         "enable_phase3_recovery": bool(enable_phase3_recovery),
         **({"deploy_config_path": deploy_config_path, "deploy_config_sha256": deploy_config_sha256} if deploy_config_path else {}),
         **({"uat_url": uat_url} if uat_url else {}),
+        **({"expires_at": expires_at} if expires_at else {}),
         "bound_at": now_utc(),
     }
     atomic_write_json(dest, record, mode=0o644)
@@ -127,7 +136,7 @@ def persist_program_binding(
     contract_sha256: str, story_set_sha256: str, approved_by: str,
     execution_mode: str | None = None, stop_before_merge: bool | None = None,
     base_branch: str = "main", enable_phase3_recovery: bool = False,
-    deploy_config_path: str = "", deploy_config_sha256: str = "", uat_url: str = "",
+    deploy_config_path: str = "", deploy_config_sha256: str = "", uat_url: str = "", expires_at: str = "",
 ) -> tuple[str, Path]:
     loop_inst = str(prog.get("loop_instance") or code.lower())
     mode = validate_execution_mode(execution_mode if execution_mode is not None else prog.get("execution_mode"))
@@ -137,7 +146,7 @@ def persist_program_binding(
         contract_sha256=contract_sha256, story_set_sha256=story_set_sha256, approved_by=approved_by,
         execution_mode=mode, stop_before_merge=stop_flag,
         base_branch=base_branch, enable_phase3_recovery=enable_phase3_recovery,
-        deploy_config_path=deploy_config_path, deploy_config_sha256=deploy_config_sha256, uat_url=uat_url,
+        deploy_config_path=deploy_config_path, deploy_config_sha256=deploy_config_sha256, uat_url=uat_url, expires_at=expires_at,
     )
     prog["execution_binding_path"] = str(bpath)
     prog["execution_mode"] = mode

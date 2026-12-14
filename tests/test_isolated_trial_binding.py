@@ -9,7 +9,7 @@ from pathlib import Path
 
 from sov_control.clients import BundleGallery, ContractInspector
 from sov_control.hooks import validate_trial_isolation, verify_pinned_deploy_config, write_execution_binding
-from sov_control.models import PHASE_PRE_SPRINT, RailViolation, atomic_write_json
+from sov_control.models import PHASE_PRE_SPRINT, AuthError, RailViolation, atomic_write_json
 from sov_control.state_machine import ControlPlane
 
 
@@ -52,11 +52,13 @@ class IsolatedTrialBindingTests(unittest.TestCase):
             "after_action_html": "", "created_at": "2026-12-14T00:00:00Z", "updated_at": "2026-12-14T00:00:00Z",
         })
         agile = _FakeAgile(sid, stories)
+        self.triggers: list[tuple] = []
+        self.agile = agile
         cp = ControlPlane(
             state_dir=state_dir, agile=agile, agile_human=agile,  # type: ignore[arg-type]
             contracts=ContractInspector(oracles_dir),
             gallery=BundleGallery(bundles_dir, "http://127.0.0.1:18799"),
-            sprint_start_hook=lambda *_a: None,
+            sprint_start_hook=lambda *a: self.triggers.append(a),
         )
         return cp, state_dir, sid
 
@@ -131,6 +133,57 @@ class IsolatedTrialBindingTests(unittest.TestCase):
             self.assertNotIn("deploy_config_path", data)
             self.assertNotIn("uat_url", data)
             verify_pinned_deploy_config(data)
+
+    def test_denied_human_approval_non_human_scope_and_mismatched_scope_prevent_launch(self) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            cp, state_dir, sid = self._setup_control(td)
+            dep_toml = td / "disposable_deploy.toml"
+            dep_toml.write_text('environment = "disp"\ndeploy_cmd = ["/bin/true"]\nsmoke_cmd = ["/bin/true"]\n', encoding="utf-8")
+
+            # Past expiry fails closed before creating approval
+            with self.assertRaises(RailViolation) as ctx_exp:
+                cp.request_sprint_approval(
+                    program="CANARY", sprint_id=sid, base_branch="trial/recovery-20261214",
+                    deploy_config_path=str(dep_toml), uat_url="http://127.0.0.1:18999",
+                    binding_expires_at="2020-01-01T00:00:00+00:00",
+                )
+            self.assertEqual(ctx_exp.exception.code, "binding_already_expired")
+
+            req = cp.request_sprint_approval(
+                program="CANARY", sprint_id=sid, base_branch="trial/recovery-20261214",
+                enable_phase3_recovery=True, deploy_config_path=str(dep_toml),
+                uat_url="http://127.0.0.1:18999", binding_expires_at="2099-01-01T00:00:00+00:00",
+            )
+            aid = req["approval_id"]
+
+            # 1. Non-human (cockpit) scope MUST be denied with zero triggers/bindings/Agile starts
+            with self.assertRaises(AuthError):
+                cp.confirm_approval(scope="cockpit", principal="neon", approval_id=aid, decision="approve", reviewer="neon", note="nope")
+            self.assertEqual(self.triggers, [])
+            self.assertFalse((state_dir / "bindings" / "canary.json").exists())
+
+            # 2. Explicit human denial (decision="reject") MUST prevent launch with zero triggers/bindings/Agile starts
+            rej = cp.confirm_approval(scope="human", principal="mark", approval_id=aid, decision="reject", reviewer="mark", note="Do not launch")
+            self.assertEqual(rej["decision"], "reject")
+            self.assertEqual(self.triggers, [])
+            self.assertFalse((state_dir / "bindings" / "canary.json").exists())
+            self.assertFalse(any(m in ("sign_approval", "start_sprint") for m, _ in self.agile.calls))
+            prog = json.loads((state_dir / "programs" / "CANARY.json").read_text(encoding="utf-8"))
+            self.assertEqual(prog["phase"], PHASE_PRE_SPRINT)
+
+            # 3. Mismatched scope (story set mutated after approval request) MUST fail closed with zero triggers/bindings
+            req2 = cp.request_sprint_approval(
+                program="CANARY", sprint_id=sid, base_branch="trial/recovery-20261214",
+                deploy_config_path=str(dep_toml), uat_url="http://127.0.0.1:18999",
+            )
+            self.agile.stories.append({"id": "st-injected", "title": "TRIAL-99 Injected", "body": "Sneak", "status": "backlog"})
+            with self.assertRaises(RailViolation) as ctx_sc:
+                cp.confirm_approval(scope="human", principal="mark", approval_id=req2["approval_id"], decision="approve", reviewer="mark", note="Approved")
+            self.assertEqual(ctx_sc.exception.code, "story_set_changed")
+            self.assertEqual(self.triggers, [])
+            self.assertFalse((state_dir / "bindings" / "canary.json").exists())
+            self.assertFalse(any(m in ("sign_approval", "start_sprint") for m, _ in self.agile.calls))
 
 
 if __name__ == "__main__":

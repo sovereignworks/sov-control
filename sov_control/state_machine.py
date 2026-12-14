@@ -334,6 +334,7 @@ class ControlPlane(BlueprintPillarMixin):
         enable_phase3_recovery: bool = False,
         deploy_config_path: str = "",
         uat_url: str = "",
+        binding_expires_at: str = "",
     ) -> dict[str, Any]:
         """Cockpit-scoped proposal pinning HTML, contract, execution mode, and story-set SHA-256 digests."""
         code, sid, mode = validate_program_code(program), validate_identifier(sprint_id, "sprint_id"), validate_execution_mode(execution_mode)
@@ -375,7 +376,7 @@ class ControlPlane(BlueprintPillarMixin):
             "story_count": len(stories), "story_set_sha256": story_digest,
             "execution_mode": mode, "stop_before_merge": bool(stop_before_merge),
             "enable_phase3_recovery": bool(enable_phase3_recovery),
-            **validate_trial_isolation(base_branch=base_branch, deploy_config_path=deploy_config_path, uat_url=uat_url),
+            **validate_trial_isolation(base_branch=base_branch, deploy_config_path=deploy_config_path, uat_url=uat_url, expires_at=binding_expires_at),
         }
         if pillar_status["required"]:
             approval_payload["pillar_digests"] = {p: info["current_digest"] for p, info in pillar_status["pillars"].items()}
@@ -519,6 +520,7 @@ class ControlPlane(BlueprintPillarMixin):
                 deploy_config_path=str(rec.get("deploy_config_path") or ""),
                 deploy_config_sha256=str(rec.get("deploy_config_sha256") or ""),
                 uat_url=str(rec.get("uat_url") or ""),
+                expires_at=str(rec.get("expires_at") or ""),
             )
 
         loop_warning = run_loop_trigger_and_save(self.sprint_start_hook, p, lambda: self._require_program(code), loop_inst, sid, cpath)
