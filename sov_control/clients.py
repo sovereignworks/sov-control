@@ -8,10 +8,11 @@ import re
 import stat
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .models import RailViolation, amendment_digest, file_lock, list_pending_amendments, validate_bundle_name
+from .models import AuthError, RailViolation, amendment_digest, file_lock, list_pending_amendments, validate_bundle_name
 
 _MAX_BUNDLE_BYTES = 10 * 1024 * 1024
 _UAT_AUTH_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}_uat_[a-z0-9_-]{1,40}\.json$")
@@ -199,3 +200,93 @@ class BundleGallery:
                 continue
             items.append({"name": safe, "url": self.url_for(safe), "size_bytes": st.st_size, "mtime": st.st_mtime})
         return sorted(items, key=lambda i: i["mtime"], reverse=True)
+
+
+SPECIALIST_SCOPE = "specialist_code_auditor"
+SPECIALIST_TOOL_CATALOG: list[dict[str, Any]] = [
+    {
+        "name": "invoke_specialist_code_auditor",
+        "description": "Invoke host-pinned tool-free read-only code_auditor role with portable durable follow-up.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["request_id", "task"],
+            "properties": {
+                "request_id": {"type": "string"},
+                "task": {"type": "string"},
+                "evidence_refs": {"type": "array", "items": {"type": "string"}},
+                "alias": {"type": "string"},
+                "continue_workflow_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "get_specialist_result",
+        "description": "Fetch persisted specialist workflow result by durable workflow_id for the authenticated caller.",
+        "inputSchema": {"type": "object", "required": ["workflow_id"], "properties": {"workflow_id": {"type": "string"}}},
+    },
+]
+SPECIALIST_TOOLS = frozenset(t["name"] for t in SPECIALIST_TOOL_CATALOG)
+_INVOKE_KEYS = frozenset({"request_id", "task", "evidence_refs", "alias", "continue_workflow_id"})
+
+
+def specialist_catalog_for(scope: str, default_catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return SPECIALIST_TOOL_CATALOG if scope == SPECIALIST_SCOPE else default_catalog
+
+
+def dispatch_specialist_scope(
+    bridge: SpecialistControlBridge | None, *, scope: str, principal: str, name: str, args: dict[str, Any],
+) -> dict[str, Any]:
+    if bridge is None or name not in SPECIALIST_TOOLS:
+        raise AuthError(f"tool_forbidden_for_scope:{name}:{scope}")
+    return bridge.dispatch(principal=principal, name=name, args=args)
+
+
+class SpecialistControlBridge:
+    """Opt-in host-pinned bridge for tool-free code_auditor invocation & durable result lookup."""
+
+    def __init__(
+        self,
+        *,
+        invoke_fn: Callable[..., dict[str, Any]],
+        result_fn: Callable[..., dict[str, Any]],
+        evidence_catalog: dict[str, dict[str, str]],
+    ) -> None:
+        self._invoke_fn = invoke_fn
+        self._result_fn = result_fn
+        self._evidence_catalog = {k: dict(v) for k, v in evidence_catalog.items()}
+
+    def _resolve_evidence(self, raw_refs: Any) -> list[dict[str, str]]:
+        if raw_refs is None:
+            return []
+        if not isinstance(raw_refs, list) or not all(isinstance(r, str) for r in raw_refs):
+            raise RailViolation("invalid_evidence_refs", "evidence_refs must be a list of strings")
+        out: list[dict[str, str]] = []
+        for ref in raw_refs:
+            if ref not in self._evidence_catalog:
+                raise RailViolation("unknown_evidence_ref", f"Unpinned evidence_ref: {ref}")
+            out.append(dict(self._evidence_catalog[ref]))
+        return out
+
+    def dispatch(self, *, principal: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            if name == "get_specialist_result":
+                if extra := sorted(set(args) - {"workflow_id"}):
+                    raise RailViolation("unexpected_arguments", f"Unexpected arguments: {', '.join(extra)}")
+                return self._result_fn(str(args.get("workflow_id") or ""), caller=principal)
+            if name == "invoke_specialist_code_auditor":
+                if extra := sorted(set(args) - _INVOKE_KEYS):
+                    raise RailViolation("unexpected_arguments", f"Unexpected arguments: {', '.join(extra)}")
+                return self._invoke_fn(
+                    caller=principal,
+                    role_id="code_auditor",
+                    request_id=str(args.get("request_id") or ""),
+                    task=str(args.get("task") or ""),
+                    host_evidence=self._resolve_evidence(args.get("evidence_refs")),
+                    requested_alias=str(args["alias"]) if args.get("alias") is not None else None,
+                    continue_workflow_id=str(args["continue_workflow_id"]) if args.get("continue_workflow_id") is not None else None,
+                )
+            raise RailViolation("unknown_tool", f"Unknown specialist tool: {name}")
+        except PermissionError as exc:
+            raise AuthError(str(exc)) from None
+        except (ValueError, RuntimeError, LookupError) as exc:
+            raise RailViolation("specialist_call_rejected", str(exc)) from None

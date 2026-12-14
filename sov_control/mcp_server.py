@@ -14,7 +14,14 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .clients import BundleGallery
+from .clients import (
+    SPECIALIST_SCOPE,
+    SPECIALIST_TOOLS,
+    BundleGallery,
+    SpecialistControlBridge,
+    dispatch_specialist_scope,
+    specialist_catalog_for,
+)
 from .jobs import JobManager
 from .models import (
     ALLOWED_BLUEPRINT_FAMILIES,
@@ -70,14 +77,16 @@ AGENT_TOOLS = frozenset(
 HUMAN_TOOLS = frozenset(t["name"] for t in TOOL_CATALOG)
 
 
-def _allowed_tools_for(scope: str, control: ControlPlane) -> frozenset[str]:
+def _allowed_tools_for(
+    scope: str, control: ControlPlane, *, specialist_bridge: SpecialistControlBridge | None = None,
+) -> frozenset[str]:
     if scope == "human":
         return HUMAN_TOOLS
     if scope == "cockpit":
         return (COCKPIT_TOOLS | COCKPIT_CONFIRM_TOOLS) if control.allow_cockpit_confirm else COCKPIT_TOOLS
     if scope == "sov_app_agent":
         return AGENT_TOOLS
-    return frozenset()
+    return SPECIALIST_TOOLS if (scope == SPECIALIST_SCOPE and specialist_bridge is not None) else frozenset()
 
 
 def _jrpc_err(ident: Any, code: int, message: str) -> dict[str, Any]:
@@ -127,8 +136,7 @@ def dispatch_tool(
     name: str,
     args: dict[str, Any],
 ) -> dict[str, Any]:
-    allowed = _allowed_tools_for(scope, control)
-    if name not in allowed:
+    if name not in _allowed_tools_for(scope, control):
         raise AuthError(f"tool_forbidden_for_scope:{name}:{scope}")
     if name == "list_programs":
         return {"ok": True, "programs": control.list_programs()}
@@ -217,6 +225,21 @@ def dispatch_tool(
     raise RailViolation("unknown_tool", f"Unknown tool: {name}")
 
 
+def _dispatch_mcp_call(
+    control: ControlPlane,
+    jobs: JobManager,
+    *,
+    scope: str,
+    principal: str,
+    name: str,
+    args: dict[str, Any],
+    specialist_bridge: SpecialistControlBridge | None,
+) -> dict[str, Any]:
+    if scope == SPECIALIST_SCOPE:
+        return dispatch_specialist_scope(specialist_bridge, scope=scope, principal=principal, name=name, args=args)
+    return dispatch_tool(control, jobs, scope=scope, principal=principal, name=name, args=args)
+
+
 def handle_mcp_payload(
     control: ControlPlane,
     jobs: JobManager,
@@ -225,19 +248,17 @@ def handle_mcp_payload(
     scope: str,
     principal: str,
     skill_path: Path = DEFAULT_COCKPIT_SKILL_PATH,
+    specialist_bridge: SpecialistControlBridge | None = None,
 ) -> tuple[int, dict[str, Any] | None]:
     if not isinstance(payload, dict) or payload.get("jsonrpc") != "2.0" or not isinstance(payload.get("method"), str):
         return 400, _jrpc_err(None, -32600, "Invalid Request")
-    ident = payload.get("id")
     if "id" not in payload:
         return 202, None
-    method = payload["method"]
-    raw_params = payload.get("params")
-    params: dict[str, Any] = raw_params if isinstance(raw_params, dict) else {}
+    ident, method = payload.get("id"), payload["method"]
+    params: dict[str, Any] = payload["params"] if isinstance(payload.get("params"), dict) else {}
 
     if method == "initialize":
-        req_ver = params.get("protocolVersion")
-        proto = req_ver if req_ver in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
+        proto = params.get("protocolVersion") if params.get("protocolVersion") in SUPPORTED_PROTOCOL_VERSIONS else DEFAULT_PROTOCOL_VERSION
         return 200, {
             "jsonrpc": "2.0", "id": ident,
             "result": {"protocolVersion": proto, "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False, "subscribe": False}}, "serverInfo": {"name": "sov-control", "version": __version__}},
@@ -245,8 +266,8 @@ def handle_mcp_payload(
     if method == "ping":
         return 200, {"jsonrpc": "2.0", "id": ident, "result": {}}
     if method == "tools/list":
-        allowed = _allowed_tools_for(scope, control)
-        return 200, {"jsonrpc": "2.0", "id": ident, "result": {"tools": [t for t in TOOL_CATALOG if t["name"] in allowed]}}
+        allowed = _allowed_tools_for(scope, control, specialist_bridge=specialist_bridge)
+        return 200, {"jsonrpc": "2.0", "id": ident, "result": {"tools": [t for t in specialist_catalog_for(scope, TOOL_CATALOG) if t["name"] in allowed]}}
     if method == "resources/list":
         return 200, {"jsonrpc": "2.0", "id": ident, "result": {"resources": [{"uri": "sovworks://skills/sovworks-cockpit.md", "name": "sovworks-cockpit", "mimeType": "text/markdown"}]}}
     if method == "resources/read":
@@ -260,7 +281,7 @@ def handle_mcp_payload(
         raw_targs = params.get("arguments")
         targs: dict[str, Any] = raw_targs if isinstance(raw_targs, dict) else {}
         try:
-            res = dispatch_tool(control, jobs, scope=scope, principal=principal, name=tname, args=targs)
+            res = _dispatch_mcp_call(control, jobs, scope=scope, principal=principal, name=tname, args=targs, specialist_bridge=specialist_bridge)
             return 200, {"jsonrpc": "2.0", "id": ident, "result": _tool_ok(res)}
         except AuthError as exc:
             return 403, _jrpc_err(ident, -32001, str(exc))
@@ -276,6 +297,7 @@ def make_control_server(
     control: ControlPlane,
     jobs: JobManager,
     tokens: dict[str, dict[str, str]],
+    specialist_bridge: SpecialistControlBridge | None = None,
 ) -> ThreadingHTTPServer:
     class ControlHandler(BaseHTTPRequestHandler):
         def setup(self) -> None:
@@ -317,7 +339,10 @@ def make_control_server(
                 return
             try:
                 if self.path == "/mcp":
-                    st, resp = handle_mcp_payload(control, jobs, body, scope=principal["scope"], principal=principal["principal"])
+                    st, resp = handle_mcp_payload(
+                        control, jobs, body, scope=principal["scope"], principal=principal["principal"],
+                        specialist_bridge=specialist_bridge,
+                    )
                     self._send_json(st, resp)
                     return
                 if self.path == "/v1/confirm":
