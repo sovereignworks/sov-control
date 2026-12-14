@@ -146,8 +146,17 @@ class IsolatedTrialBindingTests(unittest.TestCase):
             b1 = json.loads(bpath.read_text(encoding="utf-8"))
             self.assertEqual(b1["expires_at"], want_exp)
 
-            # Pausing & resuming MUST preserve every isolated binding field (never reset to main / False / None)
+            # Tampering deploy TOML before resume MUST fail closed BEFORE Agile resume_sprint, and restoring lets resume succeed!
+            orig_dep = dep_toml.read_bytes()
             self.agile.sprint_status = "paused"
+            dep_toml.write_text(orig_dep.decode("utf-8") + "# tampered\n", encoding="utf-8")
+            with self.assertRaises(RailViolation) as ctx_dt:
+                cp.resume_paused_sprint(scope="human", principal="mark", program="CANARY", reason="Should fail before resume")
+            self.assertEqual(ctx_dt.exception.code, "deploy_config_tampered")
+            self.assertEqual(self.agile.sprint_status, "paused")
+            dep_toml.write_bytes(orig_dep)
+
+            # Pausing & resuming with intact TOML MUST preserve every isolated binding field (never reset to main / False / None)
             res = cp.resume_paused_sprint(scope="human", principal="mark", program="CANARY", reason="Verified recovery fix")
             self.assertTrue(res["ok"])
             b2 = json.loads(bpath.read_text(encoding="utf-8"))
@@ -156,6 +165,19 @@ class IsolatedTrialBindingTests(unittest.TestCase):
 
             # After-action evaluation MUST target the approved disposable UAT URL, never the live program UAT URL
             cp.build_after_action(scope="human", program="CANARY")
+            self.assertEqual(self.after_action_uats, ["http://127.0.0.1:18999"])
+
+            # Deleting persisted binding MUST fail closed on BOTH resume and build_after_action (zero silent fallback to main/live UAT!)
+            bpath.unlink()
+            self.agile.sprint_status = "paused"
+            with self.assertRaises(RailViolation) as ctx_mb:
+                cp.resume_paused_sprint(scope="human", principal="mark", program="CANARY", reason="Missing binding")
+            self.assertEqual(ctx_mb.exception.code, "execution_binding_missing_or_corrupt")
+            self.assertEqual(self.agile.sprint_status, "paused")
+            self.assertFalse(bpath.exists())
+            with self.assertRaises(RailViolation) as ctx_aa:
+                cp.build_after_action(scope="human", program="CANARY")
+            self.assertEqual(ctx_aa.exception.code, "execution_binding_missing_or_corrupt")
             self.assertEqual(self.after_action_uats, ["http://127.0.0.1:18999"])
 
     def test_default_binding_preserves_unchanged_production_defaults(self) -> None:

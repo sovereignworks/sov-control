@@ -132,17 +132,27 @@ def write_execution_binding(
 
 
 def read_program_binding(prog: dict[str, Any], *, expected_sprint_id: str = "") -> dict[str, Any]:
-    """Read the active program's persisted execution binding if present and matching expected_sprint_id."""
+    """Read the active program's persisted execution binding; fail closed if recorded path is missing/corrupt."""
     raw = str(prog.get("execution_binding_path") or "").strip()
-    if not raw or not (bp := Path(raw)).is_file():
+    if not raw:
         return {}
+    if not (bp := Path(raw)).is_file():
+        raise RailViolation("execution_binding_missing_or_corrupt", f"Approved execution binding missing: {bp.name}")
     try:
         data = json.loads(bp.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    except (OSError, ValueError) as exc:
+        raise RailViolation("execution_binding_missing_or_corrupt", f"Approved execution binding unreadable: {bp.name}") from exc
     if not isinstance(data, dict) or (expected_sprint_id and str(data.get("sprint_id") or "") != expected_sprint_id):
-        return {}
+        raise RailViolation("execution_binding_missing_or_corrupt", "Approved execution binding does not match active sprint.")
     return data
+
+
+def load_verified_resume_binding(prog: dict[str, Any], *, expected_sprint_id: str) -> dict[str, Any]:
+    """Read and re-verify the active sprint's approved binding before any Agile resume side effects."""
+    cur_bind = read_program_binding(prog, expected_sprint_id=expected_sprint_id)
+    if cur_bind:
+        verify_pinned_deploy_config(cur_bind)
+    return cur_bind
 
 
 def persist_program_binding(
@@ -151,16 +161,21 @@ def persist_program_binding(
     execution_mode: str | None = None, stop_before_merge: bool | None = None,
     base_branch: str = "main", enable_phase3_recovery: bool = False,
     deploy_config_path: str = "", deploy_config_sha256: str = "", uat_url: str = "", expires_at: str = "",
+    base_binding: dict[str, Any] | None = None,
 ) -> tuple[str, Path]:
     loop_inst = str(prog.get("loop_instance") or code.lower())
     mode = validate_execution_mode(execution_mode if execution_mode is not None else prog.get("execution_mode"))
     stop_flag = bool(stop_before_merge if stop_before_merge is not None else prog.get("stop_before_merge", False))
+    bb = base_binding or {}
     bpath = write_execution_binding(
         state_dir / "bindings", loop_inst, program=code, sprint_id=sid, contract_path=cpath,
         contract_sha256=contract_sha256, story_set_sha256=story_set_sha256, approved_by=approved_by,
         execution_mode=mode, stop_before_merge=stop_flag,
-        base_branch=base_branch, enable_phase3_recovery=enable_phase3_recovery,
-        deploy_config_path=deploy_config_path, deploy_config_sha256=deploy_config_sha256, uat_url=uat_url, expires_at=expires_at,
+        base_branch=str(bb.get("base_branch") or base_branch),
+        enable_phase3_recovery=bool(bb.get("enable_phase3_recovery", enable_phase3_recovery)),
+        deploy_config_path=str(bb.get("deploy_config_path") or deploy_config_path),
+        deploy_config_sha256=str(bb.get("deploy_config_sha256") or deploy_config_sha256),
+        uat_url=str(bb.get("uat_url") or uat_url), expires_at=str(bb.get("expires_at") or expires_at),
     )
     prog["execution_binding_path"] = str(bpath)
     prog["execution_mode"] = mode

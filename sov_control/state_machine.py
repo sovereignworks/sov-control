@@ -16,6 +16,7 @@ from .hooks import (
     SprintStartHook,
     default_after_action,
     default_init_oracle,
+    load_verified_resume_binding,
     persist_program_binding,
     read_program_binding,
     record_intervention_evidence,
@@ -564,6 +565,7 @@ class ControlPlane(BlueprintPillarMixin):
             retrying_trigger = self._can_retry_trigger(cur_status, prog)
             if cur_status != "paused" and not retrying_trigger:
                 raise RailViolation("invalid_sprint_status", f"Sprint {sid} is {cur_status!r}, expected 'paused'.")
+            cur_bind = load_verified_resume_binding(prog, expected_sprint_id=sid)
             resume_key = str(prog.get("pending_intervention_resume_key") or "").strip() or uuid.uuid4().hex[:16]
             prog["pending_intervention_resume_key"] = resume_key
             atomic_write_json(p, prog)
@@ -584,19 +586,11 @@ class ControlPlane(BlueprintPillarMixin):
                 }
             if cur_status == "paused":
                 self.agile_human.rpc("resume_sprint", sprint_id=sid, reason=delegated_reason[:300])
-            cpath, cur_bind = Path(str(csum["path"])), read_program_binding(prog, expected_sprint_id=sid)
-            if cur_bind:
-                verify_pinned_deploy_config(cur_bind)
             loop_inst, _ = persist_program_binding(
-                self.state_dir, p, prog, code=code, sid=sid, cpath=cpath,
+                self.state_dir, p, prog, code=code, sid=sid, cpath=(cpath := Path(str(csum["path"]))),
                 contract_sha256=str(csum.get("sha256", "")),
                 story_set_sha256=str(prog.get("approved_story_set_sha256", "")), approved_by=principal,
-                base_branch=str(cur_bind.get("base_branch") or "main"),
-                enable_phase3_recovery=bool(cur_bind.get("enable_phase3_recovery", False)),
-                deploy_config_path=str(cur_bind.get("deploy_config_path") or ""),
-                deploy_config_sha256=str(cur_bind.get("deploy_config_sha256") or ""),
-                uat_url=str(cur_bind.get("uat_url") or ""),
-                expires_at=str(cur_bind.get("expires_at") or ""),
+                base_binding=cur_bind,
             )
 
         loop_warning = run_loop_trigger_and_save(self.sprint_start_hook, p, lambda: self._require_program(code), loop_inst, sid, cpath)
@@ -631,10 +625,12 @@ class ControlPlane(BlueprintPillarMixin):
             sid = str(prog.get("current_sprint_id") or "")
             cpath = self.contracts.resolve_path(str(prog.get("oracle_contract_path") or ""))
             html_name = validate_bundle_name(f"{code.lower()}__{sid}-after-action.html")
-            html_out = self.gallery.bundles_dir / html_name
-            uat_auth = Path(prog["uat_auth_file"]) if prog.get("uat_auth_file") else None
             cur_bind = read_program_binding(prog, expected_sprint_id=sid)
-            hook_res = self.after_action_hook(cpath, str(cur_bind.get("uat_url") or prog.get("uat_url") or ""), uat_auth, html_out, ev_path)
+            hook_res = self.after_action_hook(
+                cpath, str(cur_bind.get("uat_url") or prog.get("uat_url") or ""),
+                Path(prog["uat_auth_file"]) if prog.get("uat_auth_file") else None,
+                self.gallery.bundles_dir / html_name, ev_path,
+            )
             stories = self.agile.rpc("list_sprint_stories", sprint_id=sid) if sid else []
             all_done = bool(stories) and all(str(s.get("status") or "") in ("verified", "done") for s in stories)
             prog["after_action_html"] = html_name
