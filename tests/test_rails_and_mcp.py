@@ -36,6 +36,7 @@ class FakeAgile:
         self.lint_ok: dict[str, bool] = {}
         self.approvals: list[dict[str, Any]] = []
         self.started_sprints: list[str] = []
+        self.evidence: dict[str, list[dict[str, Any]]] = {}
 
     def rpc(self, op: str, **args: Any) -> Any:
         if op == "list_visions":
@@ -60,6 +61,12 @@ class FakeAgile:
                 if s["id"] == spid:
                     s["status"] = "active"
             return {"ok": True}
+        if op == "record_evidence":
+            sid = str(args["story_id"])
+            self.evidence.setdefault(sid, []).append(dict(args))
+            return {"id": f"ev-{len(self.evidence[sid])}"}
+        if op == "story_history":
+            return {"evidence": list(self.evidence.get(str(args["story_id"]), [])), "deliveries": [], "reviews": []}
         raise AssertionError(f"unexpected agile op: {op}")
 
 

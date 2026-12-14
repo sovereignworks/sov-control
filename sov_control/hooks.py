@@ -102,9 +102,32 @@ def run_loop_trigger_and_save(
         prog = load_prog()
         prog["last_loop_trigger_warning"] = warning
         prog["loop_launch_status"] = "failed" if warning else "launched"
+        if not warning and prog.get("pending_intervention_resume_key"):
+            prog["pending_intervention_resume_key"] = ""
         prog["updated_at"] = now_utc()
         atomic_write_json(prog_path, prog)
     return warning
+
+
+def _ev_resume_key(ev: Any) -> str:
+    if not isinstance(ev, dict) or ev.get("kind") != "intervention":
+        return ""
+    try:
+        data = json.loads(str(ev.get("summary") or ""))
+    except ValueError:
+        return ""
+    return str(data.get("resume_key") or "") if isinstance(data, dict) else ""
+
+
+def _has_intervention_resume_key(agile: Any, story_id: str, resume_key: str) -> bool | None:
+    if not resume_key:
+        return False
+    try:
+        hist = agile.rpc("story_history", story_id=story_id) or {}
+    except Exception:  # noqa: BLE001
+        return None
+    items = (hist.get("evidence") or []) if isinstance(hist, dict) else ()
+    return any(_ev_resume_key(ev) == resume_key for ev in items)
 
 
 def record_intervention_evidence(
@@ -115,8 +138,9 @@ def record_intervention_evidence(
     actor_id: str,
     mode: str,
     reason: str,
+    resume_key: str = "",
 ) -> str | None:
-    """Record story-linked `kind='intervention'` evidence on manual sprint resume for honest autonomy accounting."""
+    """Record idempotent story-linked `kind='intervention'` evidence on manual sprint resume."""
     try:
         stories = agile.rpc("list_sprint_stories", sprint_id=sprint_id) or []
     except Exception:  # noqa: BLE001
@@ -131,10 +155,18 @@ def record_intervention_evidence(
             (str(s["id"]) for s in stories if isinstance(s, dict) and s.get("id") and s.get("status") not in ("verified", "done")),
             story_ids[0],
         )
-    summary = json.dumps(
-        {"event": "resume_paused_sprint", "sprint_id": sprint_id, "story_id": target_sid, "actor_id": actor_id, "mode": mode, "reason": reason[:200], "ts": now_utc()},
-        sort_keys=True,
-    )[:1000]
+    already = _has_intervention_resume_key(agile, target_sid, resume_key)
+    if already is None:
+        return None
+    if already:
+        return target_sid
+    payload: dict[str, Any] = {
+        "event": "resume_paused_sprint", "sprint_id": sprint_id, "story_id": target_sid,
+        "actor_id": actor_id, "mode": mode, "reason": reason[:200], "ts": now_utc(),
+    }
+    if resume_key:
+        payload["resume_key"] = resume_key
+    summary = json.dumps(payload, sort_keys=True)[:1000]
     try:
         agile.rpc("record_evidence", story_id=target_sid, kind="intervention", passed=True, summary=summary)
     except Exception:  # noqa: BLE001

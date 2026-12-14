@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -547,6 +548,24 @@ class ControlPlane(BlueprintPillarMixin):
             retrying_trigger = self._can_retry_trigger(cur_status, prog)
             if cur_status != "paused" and not retrying_trigger:
                 raise RailViolation("invalid_sprint_status", f"Sprint {sid} is {cur_status!r}, expected 'paused'.")
+            resume_key = str(prog.get("pending_intervention_resume_key") or "").strip() or uuid.uuid4().hex[:16]
+            prog["pending_intervention_resume_key"] = resume_key
+            atomic_write_json(p, prog)
+            intervention_sid = record_intervention_evidence(
+                self.agile_human, sprint=sprint, sprint_id=sid, actor_id=principal, mode=mode, reason=clean_reason, resume_key=resume_key,
+            )
+            if intervention_sid is None:
+                prog["loop_launch_status"] = "failed"
+                prog["last_loop_trigger_warning"] = "intervention_evidence_record_failed"
+                prog["updated_at"] = now_utc()
+                atomic_write_json(p, prog)
+                append_audit_jsonl(self.audit_path, {"event": "resume_paused_sprint", "program": code, "sprint_id": sid, "story_id": None, "resume_key": resume_key, "reason": delegated_reason[:300], "authenticated_principal": principal, "confirmation_mode": mode, "retrying_trigger": retrying_trigger, "loop_trigger_warning": "intervention_evidence_record_failed"})
+                return {
+                    "ok": False, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING,
+                    "resumed": False, "retrying_trigger": retrying_trigger, "intervention_story_id": None,
+                    "resume_key": resume_key, "loop_launched": False,
+                    "loop_trigger_warning": "intervention_evidence_record_failed", "error": "intervention_evidence_record_failed",
+                }
             if cur_status == "paused":
                 self.agile_human.rpc("resume_sprint", sprint_id=sid, reason=delegated_reason[:300])
             cpath = Path(str(csum["path"]))
@@ -556,13 +575,12 @@ class ControlPlane(BlueprintPillarMixin):
                 story_set_sha256=str(prog.get("approved_story_set_sha256", "")), approved_by=principal,
             )
 
-        intervention_sid = record_intervention_evidence(self.agile_human, sprint=sprint, sprint_id=sid, actor_id=principal, mode=mode, reason=clean_reason)
         loop_warning = run_loop_trigger_and_save(self.sprint_start_hook, p, lambda: self._require_program(code), loop_inst, sid, cpath)
-        append_audit_jsonl(self.audit_path, {"event": "resume_paused_sprint", "program": code, "sprint_id": sid, "story_id": intervention_sid, "reason": delegated_reason[:300], "authenticated_principal": principal, "confirmation_mode": mode, "retrying_trigger": retrying_trigger, "loop_trigger_warning": loop_warning})
+        append_audit_jsonl(self.audit_path, {"event": "resume_paused_sprint", "program": code, "sprint_id": sid, "story_id": intervention_sid, "resume_key": resume_key, "reason": delegated_reason[:300], "authenticated_principal": principal, "confirmation_mode": mode, "retrying_trigger": retrying_trigger, "loop_trigger_warning": loop_warning})
         return {
             "ok": True, "program": code, "sprint_id": sid, "phase": PHASE_RUNNING,
             "resumed": True, "retrying_trigger": retrying_trigger, "intervention_story_id": intervention_sid,
-            "loop_launched": not bool(loop_warning), "loop_trigger_warning": loop_warning,
+            "resume_key": resume_key, "loop_launched": not bool(loop_warning), "loop_trigger_warning": loop_warning,
         }
 
     def get_sprint_status(self, code: str) -> dict[str, Any]:
