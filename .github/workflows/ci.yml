@@ -4,16 +4,23 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   test:
-    runs-on: ${{ vars.SOV_RUNNER_LABEL || 'ubuntu-latest' }}
+    runs-on: sovworks-private
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - name: Setup Python venv and dev tools
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - name: Setup Python venv, dev tools, and pinned sov-qa gates
         run: |
           /usr/bin/python3 -m venv .venv
           .venv/bin/pip install --upgrade pip
-          .venv/bin/pip install ruff pyright tach vulture complexipy
+          .venv/bin/pip install "dbos>=3.7,<4" ruff pyright tach vulture complexipy
+          .venv/bin/pip install --no-deps "git+https://github.com/sovereignworks/sov-qa.git@e52883ae5336ee63f746bff53ffb6701415dd1c5"
       - name: Static gates (ruff, pyright, tach, vulture, complexipy)
         run: |
           .venv/bin/ruff check sov_control tests
@@ -21,5 +28,22 @@ jobs:
           .venv/bin/tach check
           .venv/bin/vulture sov_control --min-confidence 80
           .venv/bin/complexipy --isolated --no-ignore --max-complexity-allowed 15 --failed --plain -- sov_control
-      - name: Unit & adversarial rail tests
-        run: .venv/bin/python -W error -m unittest discover -s tests -v
+      - name: Hard AST quality-budget & test-integrity gates
+        run: |
+          .venv/bin/python -W error -m sov_qa.policy size-gate --repo .
+          .venv/bin/python -W error -m sov_qa.test_gate tests/test_*.py
+      - name: Unit & adversarial rail tests (zero silent skips)
+        run: |
+          .venv/bin/python -W error - <<'PY'
+          import unittest
+
+          suite = unittest.defaultTestLoader.discover("tests", pattern="test_*.py")
+          res = unittest.TextTestRunner(verbosity=2).run(suite)
+          if not res.wasSuccessful():
+              raise SystemExit(1)
+          if res.testsRun < 30:
+              raise SystemExit(f"ERR: collected test count {res.testsRun} below minimum 30")
+          if res.skipped:
+              raise SystemExit(f"ERR: silent skips forbidden in sov-control CI: {res.skipped}")
+          print(f"CONTROL_SUITES_OK: run={res.testsRun} skipped=0")
+          PY
