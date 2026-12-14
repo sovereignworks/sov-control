@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import subprocess
 import sys
@@ -13,6 +14,7 @@ from typing import Any
 from .models import (
     RailViolation,
     atomic_write_json,
+    file_lock,
     now_utc,
     validate_execution_mode,
     validate_identifier,
@@ -79,6 +81,97 @@ def persist_program_binding(
         prog["approved_story_set_sha256"] = story_set_sha256
     atomic_write_json(prog_path, prog)
     return loop_inst, bpath
+
+
+def run_loop_trigger_and_save(
+    hook: SprintStartHook | None,
+    prog_path: Path,
+    load_prog: Callable[[], dict[str, Any]],
+    loop_inst: str,
+    sid: str,
+    cpath: Path,
+) -> str:
+    """Invoke sprint_start_hook outside lock and persist honest launch status/warning onto program state."""
+    warning = ""
+    if hook is not None:
+        try:
+            hook(loop_inst, sid, cpath)
+        except Exception as exc:  # noqa: BLE001
+            warning = (str(exc).strip() or type(exc).__name__)[:300]
+    with file_lock(prog_path):
+        prog = load_prog()
+        prog["last_loop_trigger_warning"] = warning
+        prog["loop_launch_status"] = "failed" if warning else "launched"
+        if not warning and prog.get("pending_intervention_resume_key"):
+            prog["pending_intervention_resume_key"] = ""
+        prog["updated_at"] = now_utc()
+        atomic_write_json(prog_path, prog)
+    return warning
+
+
+def _ev_resume_key(ev: Any) -> str:
+    if not isinstance(ev, dict) or ev.get("kind") != "intervention":
+        return ""
+    try:
+        data = json.loads(str(ev.get("summary") or ""))
+    except ValueError:
+        return ""
+    return str(data.get("resume_key") or "") if isinstance(data, dict) else ""
+
+
+def _has_intervention_resume_key(agile: Any, story_id: str, resume_key: str) -> bool | None:
+    if not resume_key:
+        return False
+    try:
+        hist = agile.rpc("story_history", story_id=story_id) or {}
+    except Exception:  # noqa: BLE001
+        return None
+    items = (hist.get("evidence") or []) if isinstance(hist, dict) else ()
+    return any(_ev_resume_key(ev) == resume_key for ev in items)
+
+
+def record_intervention_evidence(
+    agile: Any,
+    *,
+    sprint: dict[str, Any],
+    sprint_id: str,
+    actor_id: str,
+    mode: str,
+    reason: str,
+    resume_key: str = "",
+) -> str | None:
+    """Record idempotent story-linked `kind='intervention'` evidence on manual sprint resume."""
+    try:
+        stories = agile.rpc("list_sprint_stories", sprint_id=sprint_id) or []
+    except Exception:  # noqa: BLE001
+        return None
+    story_ids = [str(s["id"]) for s in stories if isinstance(s, dict) and s.get("id")]
+    if not story_ids:
+        return None
+    pause_tokens = set(re.split(r"[:\s,;()]+", str(sprint.get("pause_reason") or "")))
+    target_sid = next((sid for sid in story_ids if sid in pause_tokens), "")
+    if not target_sid:
+        target_sid = next(
+            (str(s["id"]) for s in stories if isinstance(s, dict) and s.get("id") and s.get("status") not in ("verified", "done")),
+            story_ids[0],
+        )
+    already = _has_intervention_resume_key(agile, target_sid, resume_key)
+    if already is None:
+        return None
+    if already:
+        return target_sid
+    payload: dict[str, Any] = {
+        "event": "resume_paused_sprint", "sprint_id": sprint_id, "story_id": target_sid,
+        "actor_id": actor_id, "mode": mode, "reason": reason[:200], "ts": now_utc(),
+    }
+    if resume_key:
+        payload["resume_key"] = resume_key
+    summary = json.dumps(payload, sort_keys=True)[:1000]
+    try:
+        agile.rpc("record_evidence", story_id=target_sid, kind="intervention", passed=True, summary=summary)
+    except Exception:  # noqa: BLE001
+        return None
+    return target_sid
 
 
 def _parse_last_json(stdout: str, code: str) -> dict[str, Any]:
