@@ -19,6 +19,8 @@ from .hooks import (
     persist_program_binding,
     record_intervention_evidence,
     run_loop_trigger_and_save,
+    validate_trial_isolation,
+    verify_pinned_deploy_config,
 )
 from .models import (
     PHASE_AFTER_ACTION,
@@ -328,6 +330,10 @@ class ControlPlane(BlueprintPillarMixin):
         summary: str = "",
         execution_mode: str | None = None,
         stop_before_merge: bool = False,
+        base_branch: str = "main",
+        enable_phase3_recovery: bool = False,
+        deploy_config_path: str = "",
+        uat_url: str = "",
     ) -> dict[str, Any]:
         """Cockpit-scoped proposal pinning HTML, contract, execution mode, and story-set SHA-256 digests."""
         code, sid, mode = validate_program_code(program), validate_identifier(sprint_id, "sprint_id"), validate_execution_mode(execution_mode)
@@ -368,6 +374,8 @@ class ControlPlane(BlueprintPillarMixin):
             "oracle_contract_sha256": csum["sha256"], "contract_version": csum["version"],
             "story_count": len(stories), "story_set_sha256": story_digest,
             "execution_mode": mode, "stop_before_merge": bool(stop_before_merge),
+            "enable_phase3_recovery": bool(enable_phase3_recovery),
+            **validate_trial_isolation(base_branch=base_branch, deploy_config_path=deploy_config_path, uat_url=uat_url),
         }
         if pillar_status["required"]:
             approval_payload["pillar_digests"] = {p: info["current_digest"] for p, info in pillar_status["pillars"].items()}
@@ -465,6 +473,7 @@ class ControlPlane(BlueprintPillarMixin):
         return result
 
     def _verify_sprint_pillars(self, code: str, prog: dict[str, Any], rec: dict[str, Any]) -> None:
+        verify_pinned_deploy_config(rec)
         pillar_status = self._evaluate_pillar_status(code, prog, strict=True)
         if not pillar_status["required"]:
             return
@@ -497,8 +506,7 @@ class ControlPlane(BlueprintPillarMixin):
             if str(sprint.get("status") or "").lower() == "planned":
                 self.agile_human.rpc("sign_approval", program_code=code, artifact_kind="sprint", artifact_id=sid, outcome="approved", verbatim_quote=note[:300])
                 self.agile_human.rpc("start_sprint", sprint_id=sid)
-            prog["phase"] = PHASE_RUNNING
-            prog["updated_at"] = now_utc()
+            prog["phase"], prog["updated_at"] = PHASE_RUNNING, now_utc()
             cpath = Path(str(prog["oracle_contract_path"]))
             loop_inst, bpath = persist_program_binding(
                 self.state_dir, p, prog, code=code, sid=sid, cpath=cpath,
@@ -506,6 +514,11 @@ class ControlPlane(BlueprintPillarMixin):
                 story_set_sha256=str(rec["story_set_sha256"]), approved_by=reviewer,
                 execution_mode=str(rec.get("execution_mode") or "autonomous_sprint"),
                 stop_before_merge=bool(rec.get("stop_before_merge", False)),
+                base_branch=str(rec.get("base_branch") or "main"),
+                enable_phase3_recovery=bool(rec.get("enable_phase3_recovery", False)),
+                deploy_config_path=str(rec.get("deploy_config_path") or ""),
+                deploy_config_sha256=str(rec.get("deploy_config_sha256") or ""),
+                uat_url=str(rec.get("uat_url") or ""),
             )
 
         loop_warning = run_loop_trigger_and_save(self.sprint_start_hook, p, lambda: self._require_program(code), loop_inst, sid, cpath)

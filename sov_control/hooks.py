@@ -1,11 +1,13 @@
 """Subprocess hooks for sov-living-oracle & systemd plus persisted pending-approval storage."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
 import subprocess
 import sys
+import tomllib
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,12 +21,63 @@ from .models import (
     validate_execution_mode,
     validate_identifier,
     validate_loop_instance,
+    validate_uat_url,
 )
 
 InitOracleHook = Callable[[dict[str, Any], Path, Path], dict[str, Any]]
 AfterActionHook = Callable[[Path, str, Path | None, Path, Path | None], dict[str, Any]]
 SprintStartHook = Callable[[str, str, Path], None]
 DEFAULT_BINDINGS_DIR = Path("/var/lib/sovworks/control/bindings")
+_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+_LIVE_DEPLOY_MARKERS = ("sov-deploy-app", "sov-deploy", "sov-apps")
+_ISOLATED_UAT_HOSTS = ("127.0.0.1", "localhost")
+
+
+def validate_trial_isolation(
+    *, base_branch: str = "main", deploy_config_path: str = "", uat_url: str = "",
+    allowed_uat_hosts: tuple[str, ...] = ("sov-apps", "127.0.0.1", "localhost"),
+) -> dict[str, str]:
+    """Validate optional per-sprint isolated base_branch + trusted host-side deploy config + disposable UAT."""
+    branch = str(base_branch or "main").strip()
+    if not _BRANCH_RE.match(branch) or ".." in branch or branch.endswith(("/", ".lock")):
+        raise RailViolation("invalid_base_branch", f"Invalid base_branch: {branch!r}")
+    uat_hosts = _ISOLATED_UAT_HOSTS if branch != "main" else allowed_uat_hosts
+    clean_uat = validate_uat_url(uat_url, uat_hosts) if str(uat_url or "").strip() else ""
+    dep_raw = str(deploy_config_path or "").strip()
+    if branch != "main" and (not dep_raw or not clean_uat):
+        raise RailViolation("isolated_trial_incomplete", "Non-main base_branch requires both trusted deploy_config_path and disposable uat_url.")
+    if not dep_raw:
+        return {"base_branch": branch, **({"uat_url": clean_uat} if clean_uat else {})}
+    dep_path = Path(dep_raw)
+    if not dep_path.is_absolute() or not dep_path.is_file() or dep_path.is_symlink():
+        raise RailViolation("invalid_deploy_config_path", f"deploy_config_path must be an existing regular absolute file: {dep_raw!r}")
+    raw_bytes = dep_path.read_bytes()
+    data = tomllib.loads(raw_bytes.decode("utf-8"))
+    for label in ("deploy_cmd", "smoke_cmd"):
+        if not isinstance(cmd := data.get(label), list) or not cmd or not all(isinstance(x, str) for x in cmd):
+            raise RailViolation("invalid_deploy_config", f"Trusted deploy config missing valid {label}.")
+        if branch != "main" and any(m in str(part).lower() for part in cmd for m in _LIVE_DEPLOY_MARKERS):
+            raise RailViolation("live_deploy_forbidden_in_isolated_mode", f"Isolated deploy config {label} cannot target live deploy/sov-apps.")
+    return {
+        "base_branch": branch,
+        "deploy_config_path": str(dep_path.resolve()),
+        "deploy_config_sha256": hashlib.sha256(raw_bytes).hexdigest(),
+        **({"uat_url": clean_uat} if clean_uat else {}),
+    }
+
+
+def verify_pinned_deploy_config(rec: dict[str, Any]) -> None:
+    """Re-verify trusted host-side deploy config SHA-256 at confirm_approval time (fail closed)."""
+    dep_raw = str(rec.get("deploy_config_path") or "").strip()
+    want_sha = str(rec.get("deploy_config_sha256") or "").strip()
+    branch = str(rec.get("base_branch") or "main").strip()
+    if branch != "main" and (not dep_raw or not want_sha or not str(rec.get("uat_url") or "").strip()):
+        raise RailViolation("isolated_trial_incomplete", "Isolated sprint approval missing pinned deploy_config_path, digest, or uat_url.")
+    if not dep_raw:
+        return
+    checked = validate_trial_isolation(base_branch=branch, deploy_config_path=dep_raw, uat_url=str(rec.get("uat_url") or ""))
+    if checked["deploy_config_sha256"] != want_sha:
+        raise RailViolation("deploy_config_tampered", "Trusted deploy config changed since sprint approval was requested.")
 
 
 def write_execution_binding(
@@ -39,6 +92,11 @@ def write_execution_binding(
     approved_by: str = "",
     execution_mode: str = "autonomous_sprint",
     stop_before_merge: bool = False,
+    base_branch: str = "main",
+    enable_phase3_recovery: bool = False,
+    deploy_config_path: str = "",
+    deploy_config_sha256: str = "",
+    uat_url: str = "",
 ) -> Path:
     """Atomically write the immutable approved sprint execution binding consumed by sov-run-loop/qa_runner."""
     inst = validate_loop_instance(loop_instance)
@@ -55,6 +113,10 @@ def write_execution_binding(
         "approved_by": approved_by,
         "execution_mode": mode,
         "stop_before_merge": bool(stop_before_merge),
+        "base_branch": str(base_branch or "main"),
+        "enable_phase3_recovery": bool(enable_phase3_recovery),
+        **({"deploy_config_path": deploy_config_path, "deploy_config_sha256": deploy_config_sha256} if deploy_config_path else {}),
+        **({"uat_url": uat_url} if uat_url else {}),
         "bound_at": now_utc(),
     }
     atomic_write_json(dest, record, mode=0o644)
@@ -65,6 +127,8 @@ def persist_program_binding(
     state_dir: Path, prog_path: Path, prog: dict[str, Any], *, code: str, sid: str, cpath: Path,
     contract_sha256: str, story_set_sha256: str, approved_by: str,
     execution_mode: str | None = None, stop_before_merge: bool | None = None,
+    base_branch: str = "main", enable_phase3_recovery: bool = False,
+    deploy_config_path: str = "", deploy_config_sha256: str = "", uat_url: str = "",
 ) -> tuple[str, Path]:
     loop_inst = str(prog.get("loop_instance") or code.lower())
     mode = validate_execution_mode(execution_mode if execution_mode is not None else prog.get("execution_mode"))
@@ -73,6 +137,8 @@ def persist_program_binding(
         state_dir / "bindings", loop_inst, program=code, sprint_id=sid, contract_path=cpath,
         contract_sha256=contract_sha256, story_set_sha256=story_set_sha256, approved_by=approved_by,
         execution_mode=mode, stop_before_merge=stop_flag,
+        base_branch=base_branch, enable_phase3_recovery=enable_phase3_recovery,
+        deploy_config_path=deploy_config_path, deploy_config_sha256=deploy_config_sha256, uat_url=uat_url,
     )
     prog["execution_binding_path"] = str(bpath)
     prog["execution_mode"] = mode
