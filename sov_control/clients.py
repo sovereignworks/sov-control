@@ -2,16 +2,18 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import re
 import stat
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .models import RailViolation, amendment_digest, file_lock, list_pending_amendments, validate_bundle_name
+from .models import AuthError, RailViolation, amendment_digest, file_lock, list_pending_amendments, validate_bundle_name
 
 _MAX_BUNDLE_BYTES = 10 * 1024 * 1024
 _UAT_AUTH_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}_uat_[a-z0-9_-]{1,40}\.json$")
@@ -199,3 +201,150 @@ class BundleGallery:
                 continue
             items.append({"name": safe, "url": self.url_for(safe), "size_bytes": st.st_size, "mtime": st.st_mtime})
         return sorted(items, key=lambda i: i["mtime"], reverse=True)
+
+
+SPECIALIST_SCOPE = "specialist_code_auditor"
+SPECIALIST_TOOL_CATALOG: list[dict[str, Any]] = [
+    {
+        "name": "invoke_specialist_code_auditor",
+        "description": "Invoke host-pinned tool-free read-only code_auditor role with portable durable follow-up.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["request_id", "task"],
+            "properties": {
+                "request_id": {"type": "string"},
+                "task": {"type": "string"},
+                "evidence_refs": {"type": "array", "items": {"type": "string"}},
+                "alias": {"type": "string"},
+                "continue_workflow_id": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "get_specialist_result",
+        "description": "Fetch persisted specialist workflow result by durable workflow_id for the authenticated caller.",
+        "inputSchema": {"type": "object", "required": ["workflow_id"], "properties": {"workflow_id": {"type": "string"}}},
+    },
+]
+SPECIALIST_TOOLS = frozenset(t["name"] for t in SPECIALIST_TOOL_CATALOG)
+_INVOKE_KEYS = frozenset({"request_id", "task", "evidence_refs", "alias", "continue_workflow_id"})
+
+
+def specialist_catalog_for(scope: str, default_catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return SPECIALIST_TOOL_CATALOG if scope == SPECIALIST_SCOPE else default_catalog
+
+
+def dispatch_specialist_scope(
+    bridge: SpecialistControlBridge | None, *, scope: str, principal: str, name: str, args: dict[str, Any],
+) -> dict[str, Any]:
+    if bridge is None or name not in SPECIALIST_TOOLS:
+        raise AuthError(f"tool_forbidden_for_scope:{name}:{scope}")
+    return bridge.dispatch(principal=principal, name=name, args=args)
+
+
+class SpecialistControlBridge:
+    """Opt-in host-pinned bridge for tool-free code_auditor invocation & durable result lookup."""
+
+    def __init__(
+        self,
+        *,
+        invoke_fn: Callable[..., dict[str, Any]],
+        result_fn: Callable[..., dict[str, Any]],
+        evidence_catalog: dict[str, dict[str, str]],
+    ) -> None:
+        self._invoke_fn = invoke_fn
+        self._result_fn = result_fn
+        self._evidence_catalog = {k: dict(v) for k, v in evidence_catalog.items()}
+
+    def _resolve_evidence(self, raw_refs: Any) -> list[dict[str, str]]:
+        if raw_refs is None:
+            return []
+        if not isinstance(raw_refs, list) or not all(isinstance(r, str) for r in raw_refs):
+            raise RailViolation("invalid_evidence_refs", "evidence_refs must be a list of strings")
+        out: list[dict[str, str]] = []
+        for ref in raw_refs:
+            if ref not in self._evidence_catalog:
+                raise RailViolation("unknown_evidence_ref", f"Unpinned evidence_ref: {ref}")
+            out.append(dict(self._evidence_catalog[ref]))
+        return out
+
+    def dispatch(self, *, principal: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
+        try:
+            if name == "get_specialist_result":
+                if extra := sorted(set(args) - {"workflow_id"}):
+                    raise RailViolation("unexpected_arguments", f"Unexpected arguments: {', '.join(extra)}")
+                return self._result_fn(str(args.get("workflow_id") or ""), caller=principal)
+            if name == "invoke_specialist_code_auditor":
+                if extra := sorted(set(args) - _INVOKE_KEYS):
+                    raise RailViolation("unexpected_arguments", f"Unexpected arguments: {', '.join(extra)}")
+                return self._invoke_fn(
+                    caller=principal,
+                    role_id="code_auditor",
+                    request_id=str(args.get("request_id") or ""),
+                    task=str(args.get("task") or ""),
+                    host_evidence=self._resolve_evidence(args.get("evidence_refs")),
+                    requested_alias=str(args["alias"]) if args.get("alias") is not None else None,
+                    continue_workflow_id=str(args["continue_workflow_id"]) if args.get("continue_workflow_id") is not None else None,
+                )
+            raise RailViolation("unknown_tool", f"Unknown specialist tool: {name}")
+        except PermissionError as exc:
+            raise AuthError(str(exc)) from None
+        except (ValueError, RuntimeError, LookupError) as exc:
+            raise RailViolation("specialist_call_rejected", str(exc)) from None
+
+
+def load_specialist_evidence_catalog(path: Path) -> dict[str, dict[str, str]]:
+    """Read and validate host-pinned evidence catalog JSON ({ref_id: {path, revision, content}})."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RailViolation("invalid_specialist_catalog", f"Cannot read specialist evidence catalog: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise RailViolation("invalid_specialist_catalog", "Specialist evidence catalog must be a JSON object")
+    out: dict[str, dict[str, str]] = {}
+    for ref_id, entry in raw.items():
+        if not (isinstance(ref_id, str) and ref_id.strip() and isinstance(entry, dict) and all(isinstance(entry.get(k), str) for k in ("path", "revision", "content"))):
+            raise RailViolation("invalid_specialist_catalog", f"Malformed specialist evidence entry: {ref_id!r}")
+        out[ref_id.strip()] = {k: entry[k] for k in ("path", "revision", "content")}
+    return out
+
+
+def _specialist_http_json(opener: urllib.request.OpenerDirector, url: str, token: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8") if body is not None else None,
+        method="POST" if body is not None else "GET",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    try:
+        with opener.open(req, timeout=180.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, {"error": exc.read().decode("utf-8", errors="replace")[:300]}
+    except (OSError, ValueError) as exc:
+        return 0, {"error": str(exc)[:300]}
+
+
+def build_specialist_bridge(
+    *, catalog_path: Path, agent_url: str, agent_token: str,
+) -> SpecialistControlBridge:
+    """Opt-in builder wiring sov_workflow.specialist_roles over HTTP to sov-agent (default disabled)."""
+    catalog = load_specialist_evidence_catalog(catalog_path)
+    try:
+        mod = importlib.import_module("sov_workflow.specialist_roles")
+    except ImportError as exc:
+        raise RailViolation("specialist_workflow_unavailable", f"sov_workflow.specialist_roles unavailable: {exc}") from exc
+    base, token, opener = agent_url.rstrip("/"), agent_token.strip(), urllib.request.build_opener(_NoRedirect())
+
+    def _call(req: dict[str, Any]) -> dict[str, Any]:
+        st, run = _specialist_http_json(opener, f"{base}/v1/calls", token, {
+            "prompt": req["prompt"], "select": req["select"], "idempotency_key": req["idempotency_key"],
+            "wait_s": float(req.get("wait_s") or 60.0), "deadline_s": int(req.get("timeout_s") or 120),
+            "writable_workspace": False,
+        })
+        if st not in (200, 202) or not isinstance(run, dict):
+            return {"state": "error", "error": f"http_{st}:{run.get('error', '') if isinstance(run, dict) else ''}"}
+        _, att = _specialist_http_json(opener, f"{base}/v1/calls/{run['id']}/attestation", token)
+        return {**run, "call_id": run["id"], "attestation": att}
+
+    mod.configure_specialist_caller(_call, adapter_enforces_tool_subset=False)
+    return SpecialistControlBridge(invoke_fn=mod.invoke_specialist_role, result_fn=mod.get_specialist_result, evidence_catalog=catalog)
