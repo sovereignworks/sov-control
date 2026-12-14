@@ -118,6 +118,20 @@ def _parse_content_length(raw: str | None, max_bytes: int) -> tuple[int, int]:
     return 0, length
 
 
+def _call_sprint_approval(control: ControlPlane, args: dict[str, Any]) -> dict[str, Any]:
+    return control.request_sprint_approval(
+        program=str(args.get("program") or ""),
+        sprint_id=str(args.get("sprint_id") or ""),
+        summary=str(args.get("summary") or ""),
+        execution_mode=args.get("execution_mode"),
+        stop_before_merge=bool(args.get("stop_before_merge", False)),
+        base_branch=str(args.get("base_branch") or "main"),
+        enable_phase3_recovery=bool(args.get("enable_phase3_recovery", False)),
+        deploy_config_path=str(args.get("deploy_config_path") or ""),
+        uat_url=str(args.get("uat_url") or ""),
+    )
+
+
 def dispatch_tool(
     control: ControlPlane,
     jobs: JobManager,
@@ -191,21 +205,9 @@ def dispatch_tool(
     if name == "get_job":
         return jobs.get_job(str(args.get("job_id") or ""))
     if name == "generate_pre_sprint_preview":
-        raw_seed = args.get("seed")
-        seed: dict[str, Any] = raw_seed if isinstance(raw_seed, dict) else {}
-        return control.generate_pre_sprint_preview(program=str(args.get("program") or ""), sprint_id=str(args.get("sprint_id") or ""), seed=seed)
+        return control.generate_pre_sprint_preview(program=str(args.get("program") or ""), sprint_id=str(args.get("sprint_id") or ""), seed=args["seed"] if isinstance(args.get("seed"), dict) else {})
     if name == "request_sprint_approval":
-        return control.request_sprint_approval(
-            program=str(args.get("program") or ""),
-            sprint_id=str(args.get("sprint_id") or ""),
-            summary=str(args.get("summary") or ""),
-            execution_mode=args.get("execution_mode"),
-            stop_before_merge=bool(args.get("stop_before_merge", False)),
-            base_branch=str(args.get("base_branch") or "main"),
-            enable_phase3_recovery=bool(args.get("enable_phase3_recovery", False)),
-            deploy_config_path=str(args.get("deploy_config_path") or ""),
-            uat_url=str(args.get("uat_url") or ""),
-        )
+        return _call_sprint_approval(control, args)
     if name == "get_sprint_status":
         return control.get_sprint_status(str(args.get("program") or ""))
     if name == "resume_paused_sprint":

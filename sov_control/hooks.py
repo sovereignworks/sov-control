@@ -33,21 +33,7 @@ _LIVE_DEPLOY_MARKERS = ("sov-deploy-app", "sov-deploy", "sov-apps")
 _ISOLATED_UAT_HOSTS = ("127.0.0.1", "localhost")
 
 
-def validate_trial_isolation(
-    *, base_branch: str = "main", deploy_config_path: str = "", uat_url: str = "",
-    allowed_uat_hosts: tuple[str, ...] = ("sov-apps", "127.0.0.1", "localhost"),
-) -> dict[str, str]:
-    """Validate optional per-sprint isolated base_branch + trusted host-side deploy config + disposable UAT."""
-    branch = str(base_branch or "main").strip()
-    if not _BRANCH_RE.match(branch) or ".." in branch or branch.endswith(("/", ".lock")):
-        raise RailViolation("invalid_base_branch", f"Invalid base_branch: {branch!r}")
-    uat_hosts = _ISOLATED_UAT_HOSTS if branch != "main" else allowed_uat_hosts
-    clean_uat = validate_uat_url(uat_url, uat_hosts) if str(uat_url or "").strip() else ""
-    dep_raw = str(deploy_config_path or "").strip()
-    if branch != "main" and (not dep_raw or not clean_uat):
-        raise RailViolation("isolated_trial_incomplete", "Non-main base_branch requires both trusted deploy_config_path and disposable uat_url.")
-    if not dep_raw:
-        return {"base_branch": branch, **({"uat_url": clean_uat} if clean_uat else {})}
+def _load_trusted_deploy_toml(dep_raw: str, branch: str) -> tuple[str, str]:
     dep_path = Path(dep_raw)
     if not dep_path.is_absolute() or not dep_path.is_file() or dep_path.is_symlink():
         raise RailViolation("invalid_deploy_config_path", f"deploy_config_path must be an existing regular absolute file: {dep_raw!r}")
@@ -58,12 +44,25 @@ def validate_trial_isolation(
             raise RailViolation("invalid_deploy_config", f"Trusted deploy config missing valid {label}.")
         if branch != "main" and any(m in str(part).lower() for part in cmd for m in _LIVE_DEPLOY_MARKERS):
             raise RailViolation("live_deploy_forbidden_in_isolated_mode", f"Isolated deploy config {label} cannot target live deploy/sov-apps.")
-    return {
-        "base_branch": branch,
-        "deploy_config_path": str(dep_path.resolve()),
-        "deploy_config_sha256": hashlib.sha256(raw_bytes).hexdigest(),
-        **({"uat_url": clean_uat} if clean_uat else {}),
-    }
+    return str(dep_path.resolve()), hashlib.sha256(raw_bytes).hexdigest()
+
+
+def validate_trial_isolation(
+    *, base_branch: str = "main", deploy_config_path: str = "", uat_url: str = "",
+    allowed_uat_hosts: tuple[str, ...] = ("sov-apps", "127.0.0.1", "localhost"),
+) -> dict[str, str]:
+    """Validate optional per-sprint isolated base_branch + trusted host-side deploy config + disposable UAT."""
+    branch = str(base_branch or "main").strip()
+    if not _BRANCH_RE.match(branch) or ".." in branch or branch.endswith(("/", ".lock")):
+        raise RailViolation("invalid_base_branch", f"Invalid base_branch: {branch!r}")
+    clean_uat = validate_uat_url(uat_url, _ISOLATED_UAT_HOSTS if branch != "main" else allowed_uat_hosts) if str(uat_url or "").strip() else ""
+    dep_raw = str(deploy_config_path or "").strip()
+    if branch != "main" and (not dep_raw or not clean_uat):
+        raise RailViolation("isolated_trial_incomplete", "Non-main base_branch requires both trusted deploy_config_path and disposable uat_url.")
+    out: dict[str, str] = {"base_branch": branch, **({"uat_url": clean_uat} if clean_uat else {})}
+    if dep_raw:
+        out["deploy_config_path"], out["deploy_config_sha256"] = _load_trusted_deploy_toml(dep_raw, branch)
+    return out
 
 
 def verify_pinned_deploy_config(rec: dict[str, Any]) -> None:
