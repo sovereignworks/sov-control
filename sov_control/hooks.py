@@ -66,7 +66,7 @@ def validate_trial_isolation(
     dep_raw, exp_raw = str(deploy_config_path or "").strip(), _validate_expires_at(expires_at)
     if branch != "main" and (not dep_raw or not clean_uat):
         raise RailViolation("isolated_trial_incomplete", "Non-main base_branch requires both trusted deploy_config_path and disposable uat_url.")
-    out: dict[str, str] = {"base_branch": branch, **({"uat_url": clean_uat} if clean_uat else {}), **({"expires_at": exp_raw} if exp_raw else {})}
+    out: dict[str, str] = {"base_branch": branch, **({"uat_url": clean_uat} if clean_uat else {}), **({"binding_expires_at": exp_raw} if exp_raw else {})}
     if dep_raw:
         out["deploy_config_path"], out["deploy_config_sha256"] = _load_trusted_deploy_toml(dep_raw, branch)
     return out
@@ -129,6 +129,20 @@ def write_execution_binding(
     }
     atomic_write_json(dest, record, mode=0o644)
     return dest
+
+
+def read_program_binding(prog: dict[str, Any], *, expected_sprint_id: str = "") -> dict[str, Any]:
+    """Read the active program's persisted execution binding if present and matching expected_sprint_id."""
+    raw = str(prog.get("execution_binding_path") or "").strip()
+    if not raw or not (bp := Path(raw)).is_file():
+        return {}
+    try:
+        data = json.loads(bp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict) or (expected_sprint_id and str(data.get("sprint_id") or "") != expected_sprint_id):
+        return {}
+    return data
 
 
 def persist_program_binding(

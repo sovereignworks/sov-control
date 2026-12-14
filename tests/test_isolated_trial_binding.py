@@ -17,16 +17,21 @@ class _FakeAgile:
     def __init__(self, sprint_id: str, stories: list[dict]) -> None:
         self.sprint_id = sprint_id
         self.stories = stories
+        self.sprint_status = "planned"
         self.calls: list[tuple[str, dict]] = []
 
     def rpc(self, method: str, **kwargs):
         self.calls.append((method, kwargs))
         if method == "list_sprints":
-            return [{"id": self.sprint_id, "program_code": "CANARY", "status": "planned"}]
+            return [{"id": self.sprint_id, "program_code": "CANARY", "status": self.sprint_status}]
         if method == "list_sprint_stories":
             return list(self.stories)
         if method == "lint_story":
             return {"ok": True}
+        if method == "start_sprint":
+            self.sprint_status = "active"
+        if method == "resume_sprint":
+            self.sprint_status = "active"
         return {"ok": True}
 
 
@@ -53,12 +58,14 @@ class IsolatedTrialBindingTests(unittest.TestCase):
         })
         agile = _FakeAgile(sid, stories)
         self.triggers: list[tuple] = []
+        self.after_action_uats: list[str] = []
         self.agile = agile
         cp = ControlPlane(
             state_dir=state_dir, agile=agile, agile_human=agile,  # type: ignore[arg-type]
             contracts=ContractInspector(oracles_dir),
             gallery=BundleGallery(bundles_dir, "http://127.0.0.1:18799"),
             sprint_start_hook=lambda *a: self.triggers.append(a),
+            after_action_hook=lambda _c, uat, _a, out, _e: (self.after_action_uats.append(uat), out.write_text("<html>aa</html>", encoding="utf-8"), {"ok": True, "uat_url": uat})[2],
         )
         return cp, state_dir, sid
 
@@ -118,8 +125,38 @@ class IsolatedTrialBindingTests(unittest.TestCase):
             self.assertEqual(binding["deploy_config_path"], str(dep_toml.resolve()))
             self.assertEqual(binding["deploy_config_sha256"], hashlib.sha256(orig_bytes).hexdigest())
             self.assertEqual(binding["uat_url"], "http://127.0.0.1:18999")
+            self.assertNotIn("expires_at", binding)
             prog = json.loads((state_dir / "programs" / "CANARY.json").read_text(encoding="utf-8"))
             self.assertEqual(prog["uat_url"], "http://live-uat.example:8089")
+
+    def test_binding_expiry_resume_preservation_and_after_action_disposable_uat(self) -> None:
+        with tempfile.TemporaryDirectory() as td_raw:
+            td = Path(td_raw)
+            cp, state_dir, sid = self._setup_control(td)
+            dep_toml = td / "disposable_deploy.toml"
+            dep_toml.write_text('environment = "disp"\ndeploy_cmd = ["/bin/true"]\nsmoke_cmd = ["/bin/true"]\n', encoding="utf-8")
+            want_exp = "2099-01-01T00:00:00+00:00"
+            req = cp.request_sprint_approval(
+                program="CANARY", sprint_id=sid, base_branch="trial/recovery-20261214",
+                enable_phase3_recovery=True, deploy_config_path=str(dep_toml),
+                uat_url="http://127.0.0.1:18999", binding_expires_at=want_exp,
+            )
+            cp.confirm_approval(scope="human", principal="mark", approval_id=req["approval_id"], decision="approve", reviewer="mark", note="Approved")
+            bpath = state_dir / "bindings" / "canary.json"
+            b1 = json.loads(bpath.read_text(encoding="utf-8"))
+            self.assertEqual(b1["expires_at"], want_exp)
+
+            # Pausing & resuming MUST preserve every isolated binding field (never reset to main / False / None)
+            self.agile.sprint_status = "paused"
+            res = cp.resume_paused_sprint(scope="human", principal="mark", program="CANARY", reason="Verified recovery fix")
+            self.assertTrue(res["ok"])
+            b2 = json.loads(bpath.read_text(encoding="utf-8"))
+            for key in ("base_branch", "enable_phase3_recovery", "deploy_config_path", "deploy_config_sha256", "uat_url", "expires_at"):
+                self.assertEqual(b2[key], b1[key])
+
+            # After-action evaluation MUST target the approved disposable UAT URL, never the live program UAT URL
+            cp.build_after_action(scope="human", program="CANARY")
+            self.assertEqual(self.after_action_uats, ["http://127.0.0.1:18999"])
 
     def test_default_binding_preserves_unchanged_production_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as td_raw:
