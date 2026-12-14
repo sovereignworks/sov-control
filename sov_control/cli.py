@@ -39,6 +39,70 @@ def _post_human_json(url: str, token: str, payload: dict) -> int:
         return 1
 
 
+def _post_mcp_tool(url: str, token: str, tool_name: str, arguments: dict) -> int:
+    payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool_name, "arguments": arguments}}
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/mcp", data=json.dumps(payload).encode("utf-8"),
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30.0) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        print(exc.read().decode("utf-8", errors="replace"), file=sys.stderr)
+        return 1
+    result = body.get("result") if isinstance(body, dict) else None
+    if not isinstance(result, dict):
+        print(json.dumps(body), file=sys.stderr)
+        return 1
+    text = str(((result.get("content") or [{}])[0]).get("text") or "")
+    if result.get("isError"):
+        print(text, file=sys.stderr)
+        return 1
+    print(text)
+    return 0
+
+
+def _register_specialist_subcommands(sub: argparse._SubParsersAction) -> None:
+    p_inv = sub.add_parser("specialist-invoke", help="Invoke scoped tool-free code_auditor over sov-control /mcp")
+    p_inv.add_argument("--url", default="http://127.0.0.1:18785")
+    p_inv.add_argument("--token-file", required=True)
+    p_inv.add_argument("--request-id", required=True)
+    p_inv.add_argument("--task", required=True)
+    p_inv.add_argument("--evidence-ref", action="append", default=[])
+    p_inv.add_argument("--alias", default=None)
+    p_inv.add_argument("--continue-workflow-id", default=None)
+
+    p_res = sub.add_parser("specialist-result", help="Fetch persisted specialist result by durable workflow_id over /mcp")
+    p_res.add_argument("--url", default="http://127.0.0.1:18785")
+    p_res.add_argument("--token-file", required=True)
+    p_res.add_argument("--workflow-id", required=True)
+
+
+def _dispatch_client_cmd(args: argparse.Namespace) -> int | None:
+    if args.cmd == "mcp":
+        return run_stdio_mcp(url=args.url, token=load_secret_file(Path(args.token_file)))
+    if args.cmd == "approve":
+        return _post_human_json(
+            f"{args.url.rstrip('/')}/v1/confirm",
+            load_secret_file(Path(args.token_file)),
+            {"approval_id": args.approval_id, "decision": args.decision, "reviewer": args.reviewer, "note": args.note},
+        )
+    if args.cmd == "specialist-invoke":
+        tool_args: dict[str, object] = {"request_id": args.request_id, "task": args.task}
+        if args.evidence_ref:
+            tool_args["evidence_refs"] = list(args.evidence_ref)
+        if args.alias is not None:
+            tool_args["alias"] = args.alias
+        if args.continue_workflow_id is not None:
+            tool_args["continue_workflow_id"] = args.continue_workflow_id
+        return _post_mcp_tool(args.url, load_secret_file(Path(args.token_file)), "invoke_specialist_code_auditor", tool_args)
+    if args.cmd == "specialist-result":
+        return _post_mcp_tool(args.url, load_secret_file(Path(args.token_file)), "get_specialist_result", {"workflow_id": args.workflow_id})
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-control")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -75,16 +139,11 @@ def main(argv: list[str] | None = None) -> int:
     p_app.add_argument("--note", required=True)
     p_app.add_argument("--url", default="http://127.0.0.1:18785")
     p_app.add_argument("--token-file", default="/etc/sovworks/control_token_human")
+    _register_specialist_subcommands(sub)
 
     args = parser.parse_args(argv)
-    if args.cmd == "mcp":
-        return run_stdio_mcp(url=args.url, token=load_secret_file(Path(args.token_file)))
-    if args.cmd == "approve":
-        return _post_human_json(
-            f"{args.url.rstrip('/')}/v1/confirm",
-            load_secret_file(Path(args.token_file)),
-            {"approval_id": args.approval_id, "decision": args.decision, "reviewer": args.reviewer, "note": args.note},
-        )
+    if (client_rc := _dispatch_client_cmd(args)) is not None:
+        return client_rc
 
     tokens = load_tokens_file(Path(args.tokens_file))
     agile = AgileRPCClient(args.agile_url, load_secret_file(Path(args.agile_token_file)))
