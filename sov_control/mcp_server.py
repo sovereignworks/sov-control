@@ -611,7 +611,7 @@ def load_tokens_file(path: Path) -> dict[str, dict[str, str]]:
         raise ValueError("invalid_control_tokens_file")
     out: dict[str, dict[str, str]] = {}
     for tok, info in data.items():
-        if isinstance(tok, str) and tok.strip() and isinstance(info, dict) and info.get("scope") in ("cockpit", "human"):
+        if isinstance(tok, str) and tok.strip() and isinstance(info, dict) and info.get("scope") in ("cockpit", "human", SPECIALIST_SCOPE):
             out[tok.strip()] = {"principal": str(info.get("principal") or info["scope"]), "scope": str(info["scope"])}
     if not out:
         raise ValueError("no_valid_tokens_loaded")

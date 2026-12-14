@@ -10,7 +10,13 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from .clients import AgileRPCClient, BundleGallery, ContractInspector
+from .clients import (
+    AgileRPCClient,
+    BundleGallery,
+    ContractInspector,
+    SpecialistControlBridge,
+    build_specialist_bridge,
+)
 from .hooks import trigger_systemd_loop
 from .jobs import JobManager, _default_plan_runner
 from .mcp_server import (
@@ -20,6 +26,7 @@ from .mcp_server import (
     make_gallery_server,
     run_stdio_mcp,
 )
+from .models import RailViolation
 from .state_machine import ControlPlane
 from .workflow_backend import DBOSControlBackend, create_workflow_inspector
 
@@ -64,20 +71,63 @@ def _post_mcp_tool(url: str, token: str, tool_name: str, arguments: dict) -> int
     return 0
 
 
-def _register_specialist_subcommands(sub: argparse._SubParsersAction) -> None:
-    p_inv = sub.add_parser("specialist-invoke", help="Invoke scoped tool-free code_auditor over sov-control /mcp")
-    p_inv.add_argument("--url", default="http://127.0.0.1:18785")
-    p_inv.add_argument("--token-file", required=True)
-    p_inv.add_argument("--request-id", required=True)
-    p_inv.add_argument("--task", required=True)
-    p_inv.add_argument("--evidence-ref", action="append", default=[])
-    p_inv.add_argument("--alias", default=None)
-    p_inv.add_argument("--continue-workflow-id", default=None)
+_SERVE_STR_ARGS = (
+    ("--host", "127.0.0.1", None),
+    ("--gallery-host", "0.0.0.0", None),
+    ("--gallery-base-url", "http://sov-factory:18786", None),
+    ("--state-dir", "/var/lib/sovworks/control", None),
+    ("--oracles-dir", "/var/lib/sovworks/qa/oracles", None),
+    ("--bundles-dir", "/var/lib/sovworks/qa/bundles", None),
+    ("--evidence-dir", "/var/lib/sovworks/qa/evidence", None),
+    ("--agile-url", "http://127.0.0.1:18780", None),
+    ("--agile-token-file", "/etc/sovworks/agile_token_author", None),
+    ("--agile-human-token-file", "/etc/sovworks/agile_token_mark", None),
+    ("--agent-url", "http://127.0.0.1:18790", None),
+    ("--agent-token-file", "/etc/sovworks/agent_token_author", None),
+    ("--tokens-file", "/etc/sovworks/control_tokens.json", None),
+    ("--dbos-dsn-file", "", "Optional PostgreSQL DSN file enabling durable DBOS Transact workflow execution."),
+    ("--dbos-schema", "wf_control", "PostgreSQL schema for sov-control DBOS system tables."),
+    ("--wf-reader-dsn-file", "", "Optional read-only PostgreSQL DSN file enabling Gallery /workflows inspector."),
+    ("--wf-schemas", "wf_control,wf_qa,wf_council", "Comma-separated DBOS schemas exposed in Gallery /workflows."),
+    ("--specialist-evidence-catalog", "", "Opt-in JSON file mapping evidence_ref IDs; enables specialist_code_auditor bridge (disabled by default)."),
+    ("--specialist-agent-token-file", "", "Dedicated least-privilege sov-agent bearer token file required with --specialist-evidence-catalog."),
+)
 
-    p_res = sub.add_parser("specialist-result", help="Fetch persisted specialist result by durable workflow_id over /mcp")
-    p_res.add_argument("--url", default="http://127.0.0.1:18785")
-    p_res.add_argument("--token-file", required=True)
-    p_res.add_argument("--workflow-id", required=True)
+
+_CLIENT_SUBCOMMANDS: tuple[tuple[str, str, tuple[tuple[str, dict[str, object]], ...]], ...] = (
+    ("mcp", "Stdio JSON-RPC 2.0 MCP bridge to sov-control", (
+        ("--url", {"default": "http://127.0.0.1:18785"}), ("--token-file", {"required": True}),
+    )),
+    ("approve", "HUMAN-ONLY: confirm or reject a pending approval_id over localhost", (
+        ("approval_id", {}),
+        ("--decision", {"choices": ("approve", "reject"), "required": True}),
+        ("--reviewer", {"default": "mark"}),
+        ("--note", {"required": True}),
+        ("--url", {"default": "http://127.0.0.1:18785"}),
+        ("--token-file", {"default": "/etc/sovworks/control_token_human"}),
+    )),
+    ("specialist-invoke", "Invoke scoped tool-free code_auditor over sov-control /mcp", (
+        ("--url", {"default": "http://127.0.0.1:18785"}),
+        ("--token-file", {"required": True}),
+        ("--request-id", {"required": True}),
+        ("--task", {"required": True}),
+        ("--evidence-ref", {"action": "append", "default": []}),
+        ("--alias", {"default": None}),
+        ("--continue-workflow-id", {"default": None}),
+    )),
+    ("specialist-result", "Fetch persisted specialist result by durable workflow_id over /mcp", (
+        ("--url", {"default": "http://127.0.0.1:18785"}),
+        ("--token-file", {"required": True}),
+        ("--workflow-id", {"required": True}),
+    )),
+)
+
+
+def _register_client_subcommands(sub: argparse._SubParsersAction) -> None:
+    for name, help_text, specs in _CLIENT_SUBCOMMANDS:
+        p = sub.add_parser(name, help=help_text)
+        for flag, kw in specs:
+            p.add_argument(flag, **kw)
 
 
 def _dispatch_client_cmd(args: argparse.Namespace) -> int | None:
@@ -90,56 +140,47 @@ def _dispatch_client_cmd(args: argparse.Namespace) -> int | None:
             {"approval_id": args.approval_id, "decision": args.decision, "reviewer": args.reviewer, "note": args.note},
         )
     if args.cmd == "specialist-invoke":
-        tool_args: dict[str, object] = {"request_id": args.request_id, "task": args.task}
-        if args.evidence_ref:
-            tool_args["evidence_refs"] = list(args.evidence_ref)
-        if args.alias is not None:
-            tool_args["alias"] = args.alias
-        if args.continue_workflow_id is not None:
-            tool_args["continue_workflow_id"] = args.continue_workflow_id
+        tool_args: dict[str, object] = {
+            k: v for k, v in (
+                ("request_id", args.request_id), ("task", args.task),
+                ("evidence_refs", list(args.evidence_ref) if args.evidence_ref else None),
+                ("alias", args.alias), ("continue_workflow_id", args.continue_workflow_id),
+            ) if v is not None
+        }
         return _post_mcp_tool(args.url, load_secret_file(Path(args.token_file)), "invoke_specialist_code_auditor", tool_args)
     if args.cmd == "specialist-result":
         return _post_mcp_tool(args.url, load_secret_file(Path(args.token_file)), "get_specialist_result", {"workflow_id": args.workflow_id})
     return None
 
 
+def _register_serve_subcommand(sub: argparse._SubParsersAction) -> None:
+    p_srv = sub.add_parser("serve", help="Run localhost Control Plane MCP/HTTP server + read-only HTML5 Gallery")
+    p_srv.add_argument("--port", type=int, default=18785)
+    p_srv.add_argument("--gallery-port", type=int, default=18786)
+    p_srv.add_argument("--allow-cockpit-confirm", action="store_true", help="Solo-operator chat mode: allow cockpit-scoped MCP clients to submit confirm_approval and resume_paused_sprint calls.")
+    for flag, default, help_text in _SERVE_STR_ARGS:
+        p_srv.add_argument(flag, default=default, help=help_text)
+
+
+def _resolve_serve_specialist_bridge(args: argparse.Namespace) -> SpecialistControlBridge | None:
+    catalog_raw = str(getattr(args, "specialist_evidence_catalog", "") or "").strip()
+    if not catalog_raw:
+        return None
+    tok_raw = str(getattr(args, "specialist_agent_token_file", "") or "").strip()
+    if not tok_raw:
+        raise RailViolation("missing_specialist_agent_token", "--specialist-agent-token-file is required when --specialist-evidence-catalog is set")
+    return build_specialist_bridge(
+        catalog_path=Path(catalog_raw),
+        agent_url=str(getattr(args, "agent_url", "http://127.0.0.1:18790")),
+        agent_token=load_secret_file(Path(tok_raw)),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="sov-control")
     sub = parser.add_subparsers(dest="cmd", required=True)
-
-    p_srv = sub.add_parser("serve", help="Run localhost Control Plane MCP/HTTP server + read-only HTML5 Gallery")
-    p_srv.add_argument("--host", default="127.0.0.1")
-    p_srv.add_argument("--port", type=int, default=18785)
-    p_srv.add_argument("--gallery-host", default="0.0.0.0")
-    p_srv.add_argument("--gallery-port", type=int, default=18786)
-    p_srv.add_argument("--gallery-base-url", default="http://sov-factory:18786")
-    p_srv.add_argument("--state-dir", default="/var/lib/sovworks/control")
-    p_srv.add_argument("--oracles-dir", default="/var/lib/sovworks/qa/oracles")
-    p_srv.add_argument("--bundles-dir", default="/var/lib/sovworks/qa/bundles")
-    p_srv.add_argument("--evidence-dir", default="/var/lib/sovworks/qa/evidence")
-    p_srv.add_argument("--agile-url", default="http://127.0.0.1:18780")
-    p_srv.add_argument("--agile-token-file", default="/etc/sovworks/agile_token_author")
-    p_srv.add_argument("--agile-human-token-file", default="/etc/sovworks/agile_token_mark")
-    p_srv.add_argument("--agent-token-file", default="/etc/sovworks/agent_token_author")
-    p_srv.add_argument("--tokens-file", default="/etc/sovworks/control_tokens.json")
-    p_srv.add_argument("--allow-cockpit-confirm", action="store_true", help="Solo-operator chat mode: allow cockpit-scoped MCP clients to submit confirm_approval and resume_paused_sprint calls (phase gates, SHA-256 digest checks, and delegated audit records remain enforced).")
-    p_srv.add_argument("--dbos-dsn-file", default="", help="Optional PostgreSQL DSN file enabling durable DBOS Transact workflow execution for Chungus and Sprint Review jobs.")
-    p_srv.add_argument("--dbos-schema", default="wf_control", help="PostgreSQL schema for sov-control DBOS system tables.")
-    p_srv.add_argument("--wf-reader-dsn-file", default="", help="Optional read-only PostgreSQL DSN file enabling the HTML5 Gallery /workflows inspector across SovWorks schemas.")
-    p_srv.add_argument("--wf-schemas", default="wf_control,wf_qa,wf_council", help="Comma-separated DBOS schemas exposed in the read-only Gallery /workflows inspector.")
-
-    p_mcp = sub.add_parser("mcp", help="Stdio JSON-RPC 2.0 MCP bridge to sov-control")
-    p_mcp.add_argument("--url", default="http://127.0.0.1:18785")
-    p_mcp.add_argument("--token-file", required=True)
-
-    p_app = sub.add_parser("approve", help="HUMAN-ONLY: confirm or reject a pending approval_id over localhost")
-    p_app.add_argument("approval_id")
-    p_app.add_argument("--decision", choices=("approve", "reject"), required=True)
-    p_app.add_argument("--reviewer", default="mark")
-    p_app.add_argument("--note", required=True)
-    p_app.add_argument("--url", default="http://127.0.0.1:18785")
-    p_app.add_argument("--token-file", default="/etc/sovworks/control_token_human")
-    _register_specialist_subcommands(sub)
+    _register_serve_subcommand(sub)
+    _register_client_subcommands(sub)
 
     args = parser.parse_args(argv)
     if (client_rc := _dispatch_client_cmd(args)) is not None:
@@ -180,7 +221,10 @@ def main(argv: list[str] | None = None) -> int:
         agent_token_file=args.agent_token_file, agile_token_file=args.agile_token_file,
         workflow_backend=wf_backend,
     )
-    ctrl_srv = make_control_server(args.host, args.port, control=control, jobs=jobs, tokens=tokens)
+    specialist_bridge = _resolve_serve_specialist_bridge(args)
+    ctrl_srv = make_control_server(
+        args.host, args.port, control=control, jobs=jobs, tokens=tokens, specialist_bridge=specialist_bridge,
+    )
     gal_srv = make_gallery_server(args.gallery_host, args.gallery_port, control=control, gallery=gallery, workflow_inspector=wf_inspector)
     threading.Thread(target=gal_srv.serve_forever, daemon=True).start()
     if args.allow_cockpit_confirm:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import re
@@ -290,3 +291,60 @@ class SpecialistControlBridge:
             raise AuthError(str(exc)) from None
         except (ValueError, RuntimeError, LookupError) as exc:
             raise RailViolation("specialist_call_rejected", str(exc)) from None
+
+
+def load_specialist_evidence_catalog(path: Path) -> dict[str, dict[str, str]]:
+    """Read and validate host-pinned evidence catalog JSON ({ref_id: {path, revision, content}})."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RailViolation("invalid_specialist_catalog", f"Cannot read specialist evidence catalog: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise RailViolation("invalid_specialist_catalog", "Specialist evidence catalog must be a JSON object")
+    out: dict[str, dict[str, str]] = {}
+    for ref_id, entry in raw.items():
+        if not (isinstance(ref_id, str) and ref_id.strip() and isinstance(entry, dict) and all(isinstance(entry.get(k), str) for k in ("path", "revision", "content"))):
+            raise RailViolation("invalid_specialist_catalog", f"Malformed specialist evidence entry: {ref_id!r}")
+        out[ref_id.strip()] = {k: entry[k] for k in ("path", "revision", "content")}
+    return out
+
+
+def _specialist_http_json(opener: urllib.request.OpenerDirector, url: str, token: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8") if body is not None else None,
+        method="POST" if body is not None else "GET",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    try:
+        with opener.open(req, timeout=180.0) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, {"error": exc.read().decode("utf-8", errors="replace")[:300]}
+    except (OSError, ValueError) as exc:
+        return 0, {"error": str(exc)[:300]}
+
+
+def build_specialist_bridge(
+    *, catalog_path: Path, agent_url: str, agent_token: str,
+) -> SpecialistControlBridge:
+    """Opt-in builder wiring sov_workflow.specialist_roles over HTTP to sov-agent (default disabled)."""
+    catalog = load_specialist_evidence_catalog(catalog_path)
+    try:
+        mod = importlib.import_module("sov_workflow.specialist_roles")
+    except ImportError as exc:
+        raise RailViolation("specialist_workflow_unavailable", f"sov_workflow.specialist_roles unavailable: {exc}") from exc
+    base, token, opener = agent_url.rstrip("/"), agent_token.strip(), urllib.request.build_opener(_NoRedirect())
+
+    def _call(req: dict[str, Any]) -> dict[str, Any]:
+        st, run = _specialist_http_json(opener, f"{base}/v1/calls", token, {
+            "prompt": req["prompt"], "select": req["select"], "idempotency_key": req["idempotency_key"],
+            "wait_s": float(req.get("wait_s") or 60.0), "deadline_s": int(req.get("timeout_s") or 120),
+            "writable_workspace": False,
+        })
+        if st not in (200, 202) or not isinstance(run, dict):
+            return {"state": "error", "error": f"http_{st}:{run.get('error', '') if isinstance(run, dict) else ''}"}
+        _, att = _specialist_http_json(opener, f"{base}/v1/calls/{run['id']}/attestation", token)
+        return {**run, "call_id": run["id"], "attestation": att}
+
+    mod.configure_specialist_caller(_call, adapter_enforces_tool_subset=False)
+    return SpecialistControlBridge(invoke_fn=mod.invoke_specialist_role, result_fn=mod.get_specialist_result, evidence_catalog=catalog)
