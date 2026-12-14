@@ -144,6 +144,8 @@ def read_program_binding(prog: dict[str, Any], *, expected_sprint_id: str = "") 
         raise RailViolation("execution_binding_missing_or_corrupt", f"Approved execution binding unreadable: {bp.name}") from exc
     if not isinstance(data, dict) or (expected_sprint_id and str(data.get("sprint_id") or "") != expected_sprint_id):
         raise RailViolation("execution_binding_missing_or_corrupt", "Approved execution binding does not match active sprint.")
+    if str(data.get("base_branch") or "main").strip() != "main" and not str(data.get("uat_url") or "").strip():
+        raise RailViolation("isolated_trial_incomplete", "Isolated execution binding is missing disposable uat_url.")
     return data
 
 

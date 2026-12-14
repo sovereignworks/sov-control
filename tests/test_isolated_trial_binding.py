@@ -167,6 +167,14 @@ class IsolatedTrialBindingTests(unittest.TestCase):
             cp.build_after_action(scope="human", program="CANARY")
             self.assertEqual(self.after_action_uats, ["http://127.0.0.1:18999"])
 
+            # Removing uat_url from an isolated non-main binding MUST fail closed on build_after_action (zero fallback to live UAT!)
+            b_no_uat = {k: v for k, v in b2.items() if k != "uat_url"}
+            bpath.write_text(json.dumps(b_no_uat), encoding="utf-8")
+            with self.assertRaises(RailViolation) as ctx_nu:
+                cp.build_after_action(scope="human", program="CANARY")
+            self.assertEqual(ctx_nu.exception.code, "isolated_trial_incomplete")
+            self.assertEqual(self.after_action_uats, ["http://127.0.0.1:18999"])
+
             # Deleting persisted binding MUST fail closed on BOTH resume and build_after_action (zero silent fallback to main/live UAT!)
             bpath.unlink()
             self.agile.sprint_status = "paused"
