@@ -254,17 +254,16 @@ class RoutinePREventController:
         return ("superseded", "newer_head_sha_bound") if rec["head_sha"] != expected_head_sha else None
 
     def dispatch_pending_repair(self, pending: dict[str, Any]) -> bool:
-        """Workflow-level repair dispatch: recheck revocation/hold/head/idempotency before invoking router."""
+        """Workflow-level repair dispatch under binding lock with idempotency key and revocation/hold/head recheck."""
+        if self.repair_router is None:
+            return False
         bid, sha, rkey = str(pending["binding_id"]), str(pending["head_sha"]), f"{pending['head_sha']}:{pending['reason']}"
         bpath, lock = self._paths(bid)
         with file_lock(lock):
             if self._stale_worker_reason((rec := self._read(bpath, bid)), sha) is not None or (rec.get("routed_repairs") or {}).get(rkey):
                 return False
-        if self.repair_router is not None:
             with ThreadPoolExecutor(max_workers=1) as pool:
-                pool.submit(self.repair_router, dict(pending)).result()
-        with file_lock(lock):
-            rec = self._read(bpath, bid)
+                pool.submit(self.repair_router, {**pending, "idempotency_key": f"{bid}:{rkey}"}).result()
             rec.update({"routed_repairs": dict([*list((rec.get("routed_repairs") or {}).items()), (rkey, now_utc())][-20:]), "updated_at": now_utc()})
             atomic_write_json(bpath, rec)
         return True

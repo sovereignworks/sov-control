@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib
 import json
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -244,32 +245,50 @@ class TestRoutinePREventReplay(unittest.TestCase):
             self.assertEqual(routed, [])
             self.assertIsNone(ctrl.get_target_status("bind_race")["last_reconcile"])
 
-    def test_dispatch_pending_repair_skips_when_revoked_or_replayed(self) -> None:
+    def test_dispatch_pending_repair_skips_when_revoked_held_superseded_unconfigured_or_concurrent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             routed: list[dict[str, Any]] = []
-            ctrl = RoutinePREventController(
-                state_dir=root / "state",
-                audit_path=root / "audit.jsonl",
-                reconciler=lambda b: {"ok": False, "action": "changes_requested_routed", "reason": "changes_requested", "merged": False, "deploy_skipped": True},
-                repair_router=routed.append,
-                enqueue_fn=lambda bid, eid, sha: f"wf_{eid}",
-            )
+            def rec_fn(_b: dict[str, Any]) -> dict[str, Any]:
+                return {"ok": False, "action": "changes_requested_routed", "reason": "changes_requested", "merged": False, "deploy_skipped": True}
+            # Unconfigured router (None) must NOT mark repairs routed
+            ctrl_none = RoutinePREventController(state_dir=root / "s_none", audit_path=root / "a0.jsonl", reconciler=rec_fn, enqueue_fn=lambda b, e, s: f"wf_{e}")
+            ctrl_none.register_assigned_pr_handoff(_make_binding("bind_none"), event_id="ev_n1")
+            p_none = ctrl_none.process_queued_event("bind_none", "ev_n1", SHA1, invoke_router=False)["_pending_repair"]
+            self.assertFalse(ctrl_none.dispatch_pending_repair(p_none))
+            self.assertEqual(ctrl_none.get_target_status("bind_none")["routed_repairs"], {})
+
+            ctrl = RoutinePREventController(state_dir=root / "state", audit_path=root / "audit.jsonl", reconciler=rec_fn, repair_router=routed.append, enqueue_fn=lambda b, e, s: f"wf_{e}")
+            # Revoked before dispatch -> skipped
             ctrl.register_assigned_pr_handoff(_make_binding("bind_rev_pre"), event_id="ev_rp1")
-            step_res = ctrl.process_queued_event("bind_rev_pre", "ev_rp1", SHA1, invoke_router=False)
-            pending = step_res["_pending_repair"]
-            # Revoking before workflow-level dispatch must prevent repair_router invocation
+            p_rev = ctrl.process_queued_event("bind_rev_pre", "ev_rp1", SHA1, invoke_router=False)["_pending_repair"]
             ctrl.revoke_binding("bind_rev_pre", reason="revoked_before_dispatch")
-            self.assertFalse(ctrl.dispatch_pending_repair(pending))
+            self.assertFalse(ctrl.dispatch_pending_repair(p_rev))
+            # Held (draft) before dispatch -> skipped
+            ctrl.register_assigned_pr_handoff(_make_binding("bind_hold_pre"), event_id="ev_hp1")
+            p_hold = ctrl.process_queued_event("bind_hold_pre", "ev_hp1", SHA1, invoke_router=False)["_pending_repair"]
+            ctrl.ingest_pr_event(RoutinePREvent("ev_hp_draft", "pr_updated", "sovereignworks/sov-control", 16, SHA1, "main", draft=True))
+            self.assertFalse(ctrl.dispatch_pending_repair(p_hold))
+            # Head changed before dispatch -> skipped
+            ctrl.register_assigned_pr_handoff(_make_binding("bind_head_pre"), event_id="ev_hd1")
+            p_head = ctrl.process_queued_event("bind_head_pre", "ev_hd1", SHA1, invoke_router=False)["_pending_repair"]
+            ctrl.ingest_pr_event(RoutinePREvent("ev_hd2", "repair_pushed", "sovereignworks/sov-control", 16, SHA2, "main"))
+            self.assertFalse(ctrl.dispatch_pending_repair(p_head))
             self.assertEqual(routed, [])
 
-            # Active binding dispatches once and deduplicates replay
+            # Concurrent dispatch + replay -> serialized under lock, invoked once with deterministic idempotency_key
             ctrl.register_assigned_pr_handoff(_make_binding("bind_idem"), event_id="ev_id1")
-            step_res2 = ctrl.process_queued_event("bind_idem", "ev_id1", SHA1, invoke_router=False)
-            pending2 = step_res2["_pending_repair"]
-            self.assertTrue(ctrl.dispatch_pending_repair(pending2))
-            self.assertFalse(ctrl.dispatch_pending_repair(pending2))
+            p_idem = ctrl.process_queued_event("bind_idem", "ev_id1", SHA1, invoke_router=False)["_pending_repair"]
+            results: list[bool] = []
+            threads = [threading.Thread(target=lambda: results.append(ctrl.dispatch_pending_repair(p_idem))) for _ in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(results.count(True), 1)
+            self.assertFalse(ctrl.dispatch_pending_repair(p_idem))
             self.assertEqual(len(routed), 1)
+            self.assertEqual(routed[0]["idempotency_key"], f"bind_idem:{SHA1}:changes_requested")
 
 
 class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
@@ -394,9 +413,10 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
                         "input_tokens": 10, "output_tokens": 10,
                     },
                 )
-                enqueued: list[str] = []
+                enqueued: list[dict[str, Any]] = []
 
                 def _dbos_repair_router(payload: dict[str, Any]) -> None:
+                    self.assertEqual(payload["idempotency_key"], f"{payload['binding_id']}:{payload['head_sha']}:{payload['reason']}")
                     spec = BoundedJobSpec(
                         job_id=f"rep_{payload['binding_id']}_{payload['head_sha'][:8]}",
                         program="RPR",
@@ -408,7 +428,7 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
                         telemetry_path=str(root / "tel.jsonl"),
                         max_turns=2, max_tools=2, max_seconds=60,
                     )
-                    enqueued.append(str(backend.enqueue_bounded_coding(spec)["job_id"]))
+                    enqueued.append(backend.enqueue_bounded_coding(spec))
 
                 backend.routine_pr_controller.reconciler = lambda b: {
                     "ok": False, "action": "changes_requested_routed", "reason": "changes_requested",
@@ -436,19 +456,26 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
                 )
                 self.assertEqual(st_code, 200, resp)
                 deadline = time.monotonic() + 20.0
+                rkey = f"{SHA1}:changes_requested"
                 job_res: dict[str, Any] | None = None
+                st: dict[str, Any] = {}
                 while time.monotonic() < deadline:
+                    st = backend.routine_pr_controller.get_target_status("bind_dbos_rep")
                     if enqueued:
-                        job_res = backend.get_job(enqueued[0])
-                        if job_res and job_res["status"] in ("succeeded", "failed"):
+                        job_res = backend.get_job(str(enqueued[0]["job_id"]))
+                        if job_res and job_res["status"] in ("succeeded", "failed") and rkey in st["routed_repairs"]:
                             break
                     time.sleep(0.2)
                 self.assertEqual(len(enqueued), 1)
+                self.assertFalse(enqueued[0]["deduplicated"])
                 self.assertIsNotNone(job_res)
                 assert job_res is not None
                 self.assertEqual(job_res["status"], "succeeded", job_res)
-                st = backend.routine_pr_controller.get_target_status("bind_dbos_rep")
-                self.assertIn(f"{SHA1}:changes_requested", st["routed_repairs"])
+                self.assertIn(rkey, st["routed_repairs"])
+                # Crash-replay idempotency: re-invoking router with same key deduplicates cleanly on DBOS
+                _dbos_repair_router({"binding_id": "bind_dbos_rep", "head_sha": SHA1, "reason": "changes_requested", "idempotency_key": f"bind_dbos_rep:{rkey}"})
+                self.assertTrue(enqueued[1]["deduplicated"])
+                self.assertEqual(enqueued[1]["job_id"], enqueued[0]["job_id"])
             finally:
                 backend.shutdown()
 
