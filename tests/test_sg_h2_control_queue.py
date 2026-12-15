@@ -13,69 +13,36 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from sov_control.bounded_worker import (
-    BoundedJobSpec,
-    run_bounded_coding_job,
-    snapshot_repo_hashes,
-)
+from sov_control.bounded_worker import BoundedJobSpec, run_bounded_coding_job, snapshot_repo_hashes
 from sov_control.models import atomic_write_json
 
-_HAS_DBOS = (
-    importlib.util.find_spec("dbos") is not None
-    and importlib.util.find_spec("sov_workflow.runtime") is not None
-)
+_HAS_DBOS = importlib.util.find_spec("dbos") is not None and importlib.util.find_spec("sov_workflow.runtime") is not None
 
-_SYNTH_MODULE = '''"""Synthetic sliding-window rate limiter module for SG-H2."""
-from __future__ import annotations
-
-from collections import deque
-
-
+_SYNTH_MODULE = '''from collections import deque
 class RateWindowLimiter:
-    """Sliding-window quota limiter keyed by caller ID."""
-
     def __init__(self, limit: int, window_s: float) -> None:
-        if limit <= 0:
-            raise ValueError("limit_must_be_positive")
-        if window_s <= 0:
-            raise ValueError("window_must_be_positive")
-        self.limit = int(limit)
-        self.window_s = float(window_s)
-        self._events: dict[str, deque[float]] = {}
-
-    def _evict(self, key: str, now_s: float) -> deque[float]:
+        if limit <= 0: raise ValueError("limit_must_be_positive")
+        if window_s <= 0: raise ValueError("window_must_be_positive")
+        self.limit, self.window_s, self._events = int(limit), float(window_s), {}
+    def _evict(self, key: str, now_s: float):
         q = self._events.setdefault(key, deque())
-        cutoff = now_s - self.window_s
-        while q and q[0] <= cutoff:
-            q.popleft()
+        while q and q[0] <= now_s - self.window_s: q.popleft()
         return q
-
     def allow(self, key: str, now_s: float, cost: int = 1) -> bool:
-        if not isinstance(key, str) or not key:
-            raise ValueError("key_must_be_nonempty")
-        if cost <= 0:
-            raise ValueError("cost_must_be_positive")
+        if not isinstance(key, str) or not key: raise ValueError("key_must_be_nonempty")
+        if cost <= 0: raise ValueError("cost_must_be_positive")
         q = self._evict(key, float(now_s))
-        if len(q) + cost > self.limit:
-            return False
-        for _ in range(cost):
-            q.append(float(now_s))
+        if len(q) + cost > self.limit: return False
+        for _ in range(cost): q.append(float(now_s))
         return True
-
     def remaining(self, key: str, now_s: float) -> int:
-        if key not in self._events:
-            return self.limit
-        q = self._evict(key, float(now_s))
-        return max(0, self.limit - len(q))
-
+        return self.limit if key not in self._events else max(0, self.limit - len(self._evict(key, float(now_s))))
     def reset(self, key: str) -> None:
         self._events.pop(key, None)
-
     def prune_expired(self, now_s: float) -> int:
         removed = 0
         for key in list(self._events):
-            q = self._evict(key, float(now_s))
-            if not q:
+            if not self._evict(key, float(now_s)):
                 del self._events[key]
                 removed += 1
         return removed

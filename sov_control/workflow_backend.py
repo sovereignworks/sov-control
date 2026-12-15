@@ -11,7 +11,14 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .bounded_worker import BoundedJobSpec, ModelCaller, run_bounded_coding_job
+from .bounded_worker import (
+    BoundedJobSpec,
+    ModelCaller,
+    enqueue_bounded_coding_job,
+    enrich_job_record,
+    launch_control_runtime,
+    register_bounded_coding_workflow,
+)
 from .models import (
     BLUEPRINT_ALLOWED_PHASES,
     DEFAULT_BLUEPRINT_FAMILY,
@@ -348,41 +355,12 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
             _safe_audit_failure(program, "blueprint", err)
             return {"status": "failed", "program": program, "kind": "blueprint", "meta": meta, "results": results, "error": err}
 
-    @dbos_cls.step(name="sov_control_run_bounded_coding")
-    def run_bounded_coding_step(spec_dict: dict[str, Any]) -> dict[str, Any]:
-        be = _require_backend()
-        spec = BoundedJobSpec.from_dict(spec_dict)
-        raw = run_bounded_coding_job(spec, model_caller=be.bounded_coding_caller)
-        return dict(_sanitize_value(raw))
-
-    @dbos_cls.workflow(name="sov_control_bounded_coding_workflow")
-    def bounded_coding_workflow(spec_dict: dict[str, Any]) -> dict[str, Any]:
-        program = str(spec_dict.get("program") or "")
-        job_id = str(spec_dict.get("job_id") or "")
-        try:
-            res = run_bounded_coding_step(spec_dict)
-            status = str(res.get("status") or "failed")
-            audit_job_finish_step(program, "bounded_coding", status, str(res.get("error") or ""))
-            return res
-        except Exception as exc:  # noqa: BLE001
-            if type(exc).__module__.startswith("dbos"):
-                raise
-            err = str(_sanitize_value(f"{type(exc).__name__}: {exc}"))[:300]
-            _safe_audit_failure(program, "bounded_coding", err)
-            return {
-                "status": "failed",
-                "state": "failed",
-                "kind": "bounded_coding",
-                "job_id": job_id,
-                "program": program,
-                "results": [],
-                "error": err,
-            }
-
     _WORKFLOWS["chungus"] = chungus_workflow
     _WORKFLOWS["sprint_review"] = sprint_review_workflow
     _WORKFLOWS["blueprint"] = blueprint_workflow
-    _WORKFLOWS["bounded_coding"] = bounded_coding_workflow
+    _WORKFLOWS["bounded_coding"] = register_bounded_coding_workflow(
+        dbos_cls, _require_backend, audit_job_finish_step, _safe_audit_failure, _sanitize_value,
+    )
     return _WORKFLOWS
 
 
@@ -426,39 +404,11 @@ class DBOSControlBackend:
         _ACTIVE_BACKEND = self
         try:
             self._workflows = _ensure_workflows_registered(self._dbos)
-            if self.worker_mode:
-                self._runtime = wf_rt.launch_service_dbos(
-                    "sov-control",
-                    dsn=dsn,
-                    dsn_file=dsn_file,
-                    schema=schema,
-                    app_version=self.app_version,
-                    executor_id=resolved_executor,
-                )
-                wf_rt.make_queue(CONTROL_QUEUE_NAME, partition_concurrency=1)
-                self._cancel_foreign_version_workflows()
-            else:
-                resolved_dsn = (dsn or "").strip() if dsn else (wf_rt.load_dsn_file(dsn_file) if dsn_file else "")
-                if not resolved_dsn:
-                    raise ValueError("workflow_dsn_required")
-                validated_schema = wf_rt.validate_schema_name(schema)
-                self._dbos(
-                    config={
-                        "name": "sov-control",
-                        "system_database_url": resolved_dsn,
-                        "dbos_system_schema": validated_schema,
-                        "application_version": self.app_version,
-                        "executor_id": resolved_executor,
-                        "serializer": dbos_mod.DBOSPortableJSONSerializer(),
-                        "enable_otlp": False,
-                        "use_listen_notify": False,
-                        "run_migrations": True,
-                    }
-                )
-                self._dbos.listen_queues(["__control_client_no_listen__"])
-                self._dbos.launch()
-                wf_rt.make_queue(CONTROL_QUEUE_NAME, partition_concurrency=1)
-                self._runtime = wf_rt.DBOSRuntime("sov-control", validated_schema, self.app_version)
+            self._runtime = launch_control_runtime(
+                dbos_mod, wf_rt, worker_mode=self.worker_mode, dsn=dsn, dsn_file=dsn_file,
+                schema=schema, app_version=self.app_version, executor_id=resolved_executor,
+                queue_name=CONTROL_QUEUE_NAME, on_worker_launched=self._cancel_foreign_version_workflows,
+            )
         except BaseException:
             if _ACTIVE_BACKEND is self:
                 _ACTIVE_BACKEND = None
@@ -575,29 +525,9 @@ class DBOSControlBackend:
         self.bounded_coding_caller = caller
 
     def enqueue_bounded_coding(self, spec: BoundedJobSpec) -> dict[str, Any]:
-        """Durably enqueue one bounded coding job onto CONTROL_QUEUE_NAME with idempotent job_id dedup."""
-        jid = validate_identifier(spec.job_id, "job_id")
+        """Durably enqueue one bounded coding job onto CONTROL_QUEUE_NAME with payload-verified dedup."""
         with self._enqueue_lock:
-            existing = self._dbos.list_workflows(workflow_ids=[jid], load_input=False, load_output=False)
-            if existing:
-                return {
-                    "job_id": jid,
-                    "deduplicated": True,
-                    "status": str(getattr(existing[0], "status", "") or "").upper(),
-                    "job": self.get_job(jid),
-                }
-            self._wf_rt.enqueue_partitioned(
-                CONTROL_QUEUE_NAME,
-                self._workflows["bounded_coding"],
-                spec.to_dict(),
-                partition_key=spec.program,
-                workflow_id=jid,
-            )
-            append_audit_jsonl(
-                self.control.audit_path,
-                {"event": "start_bounded_coding", "program": spec.program, "job_id": jid, "backend": "dbos"},
-            )
-            return {"job_id": jid, "deduplicated": False, "status": "ENQUEUED", "job": None}
+            return enqueue_bounded_coding_job(self, spec, CONTROL_QUEUE_NAME)
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         jid = validate_identifier(job_id, "job_id")
@@ -608,53 +538,31 @@ class DBOSControlBackend:
         output = getattr(wf, "output", None)
         out_dict = output if isinstance(output, dict) else {}
         steps_raw = self._dbos.list_workflow_steps(jid, load_output=False)
-        steps = [
-            {
-                "function_id": s.get("function_id") if isinstance(s, dict) else getattr(s, "function_id", 0),
-                "function_name": s.get("function_name") if isinstance(s, dict) else getattr(s, "function_name", ""),
-                "status": "failed" if (s.get("error") if isinstance(s, dict) else getattr(s, "error", None)) else "succeeded",
-            }
-            for s in steps_raw
-        ]
         wf_name = str(getattr(wf, "name", ""))
-        default_kind = (
-            "bounded_coding"
-            if "bounded_coding" in wf_name
-            else ("blueprint" if "blueprint" in wf_name else ("sprint_review" if "sprint_review" in wf_name else "chungus"))
-        )
-        kind = str(out_dict.get("kind") or default_kind)
+        default_kind = "blueprint" if "blueprint" in wf_name else ("sprint_review" if "sprint_review" in wf_name else "chungus")
         err_val = out_dict.get("error") or (str(getattr(wf, "error", "")) if getattr(wf, "error", None) else "")
         safe_err = str(_sanitize_value(str(err_val)))[:400] if err_val else ""
-        completed_ms = getattr(wf, "completed_at", None)
-        updated_ms = getattr(wf, "updated_at", None)
         mapped_status = _map_status(str(getattr(wf, "status", "UNKNOWN")), output)
-        finished_at = _fmt_epoch_ms(completed_ms) or (_fmt_epoch_ms(updated_ms) if mapped_status != "running" else None)
-        meta: dict[str, Any] = {
-            "queue": CONTROL_QUEUE_NAME,
-            "workflow_name": str(getattr(wf, "name", "")),
-        }
-        extra_meta = out_dict.get("meta")
-        if isinstance(extra_meta, dict):
-            meta.update(extra_meta)
-        rec: dict[str, Any] = {
-            "job_id": jid,
-            "program": str(out_dict.get("program") or getattr(wf, "queue_partition_key", "") or ""),
-            "kind": kind,
-            "status": mapped_status,
-            "backend": "dbos",
-            "schema": self.schema,
-            "recovery_attempts": int(getattr(wf, "recovery_attempts", 0) or 0),
-            "started_at": _fmt_epoch_ms(getattr(wf, "created_at", None)),
-            "finished_at": finished_at,
-            "meta": meta,
-            "results": list(out_dict.get("results") or []),
-            "steps": steps,
-            "error": safe_err,
-        }
-        for extra_key in ("state", "generation", "budget", "usage", "telemetry", "summary", "repo_hashes"):
-            if extra_key in out_dict:
-                rec[extra_key] = out_dict[extra_key]
-        return rec
+        finished_at = _fmt_epoch_ms(getattr(wf, "completed_at", None)) or (_fmt_epoch_ms(getattr(wf, "updated_at", None)) if mapped_status != "running" else None)
+        return enrich_job_record(
+            {
+                "job_id": jid,
+                "program": str(out_dict.get("program") or getattr(wf, "queue_partition_key", "") or ""),
+                "kind": str(out_dict.get("kind") or default_kind),
+                "status": mapped_status,
+                "backend": "dbos",
+                "schema": self.schema,
+                "recovery_attempts": int(getattr(wf, "recovery_attempts", 0) or 0),
+                "started_at": _fmt_epoch_ms(getattr(wf, "created_at", None)),
+                "finished_at": finished_at,
+                "results": list(out_dict.get("results") or []),
+                "error": safe_err,
+            },
+            out_dict,
+            wf,
+            steps_raw,
+            CONTROL_QUEUE_NAME,
+        )
 
     def shutdown(self) -> None:
         global _ACTIVE_BACKEND

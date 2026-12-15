@@ -26,8 +26,12 @@ path = "sov_control.health_adapter"
 depends_on = []
 
 [[modules]]
-path = "sov_control.bounded_worker"
+path = "sov_control.bounded_tools"
 depends_on = ["sov_control.models"]
+
+[[modules]]
+path = "sov_control.bounded_worker"
+depends_on = ["sov_control.models", "sov_control.bounded_tools"]
 
 [[modules]]
 path = "sov_control.workflow_backend"
