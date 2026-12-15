@@ -18,7 +18,7 @@ SHA2 = "2" * 40
 
 
 class _FlakyAgile:
-    def __init__(self, *, crash_after_post_once: bool = False, bad_list: bool = False, bad_post: bool = False) -> None:
+    def __init__(self, *, crash_after_post_once: bool = False, bad_list: Any = None, bad_post: Any = None) -> None:
         self.handoffs: list[dict[str, Any]] = []
         self.post_calls = 0
         self.crash_after_post_once = crash_after_post_once
@@ -27,13 +27,13 @@ class _FlakyAgile:
 
     def rpc(self, op: str, **args: Any) -> Any:
         if op == "list_handoffs":
-            if self.bad_list:
-                return {"unexpected": True}
+            if self.bad_list is not None:
+                return self.bad_list
             return [h for h in self.handoffs if h["recipient"] == args.get("recipient") and h["ref_id"] == args.get("ref_id")][: int(args.get("limit", 50))]
         if op == "post_handoff":
             self.post_calls += 1
-            if self.bad_post:
-                return {"ok": True}
+            if self.bad_post is not None:
+                return self.bad_post
             rec = {"id": f"ho_{self.post_calls}", **args}
             self.handoffs.append(rec)
             if self.crash_after_post_once:
@@ -84,15 +84,15 @@ class TestRoutinePRHardening(unittest.TestCase):
             self.assertIn("no worker started, no approval granted", agile.handoffs[0]["body"])
             self.assertFalse(agile.handoffs[0]["needs_human_approval"])
 
-            # Fail-closed on malformed list_handoffs or post_handoff responses
-            bad_list_router = default_agile_repair_router(_FlakyAgile(bad_list=True))
-            with self.assertRaises(RailViolation) as ctx1:
-                bad_list_router(pending)
-            self.assertEqual(ctx1.exception.code, "agile_handoff_check_failed")
-            bad_post_router = default_agile_repair_router(_FlakyAgile(bad_post=True))
-            with self.assertRaises(RailViolation) as ctx2:
-                bad_post_router(pending)
-            self.assertEqual(ctx2.exception.code, "agile_handoff_post_failed")
+            # Fail-closed on malformed list_handoffs (non-list or empty-record list) or non-string post_handoff id
+            for bad_list in ({"unexpected": True}, [{}], [{"id": 123}]):
+                with self.assertRaises(RailViolation) as ctx1:
+                    default_agile_repair_router(_FlakyAgile(bad_list=bad_list))(pending)
+                self.assertEqual(ctx1.exception.code, "agile_handoff_check_failed")
+            for bad_post in ({"ok": True}, {"id": 123}, {"id": "   "}):
+                with self.assertRaises(RailViolation) as ctx2:
+                    default_agile_repair_router(_FlakyAgile(bad_post=bad_post))(pending)
+                self.assertEqual(ctx2.exception.code, "agile_handoff_post_failed")
 
     def test_handoff_retry_guards_against_mismatched_revoked_or_completed_requests(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -129,6 +129,10 @@ class TestRoutinePRHardening(unittest.TestCase):
             self.assertEqual(ctx_dup.exception.code, "routine_pr_binding_exists")
             self.assertEqual(attempts["n"], 2)
 
+            # Different binding ID cannot overwrite an active unmerged binding for the same PR
+            with self.assertRaises(RailViolation) as ctx_pr:
+                ctrl.dispatch_rpc(_handoff_args("bind_hijack", pr=16, sha=SHA1, eid="ev_hj"))
+            self.assertEqual(ctx_pr.exception.code, "routine_pr_binding_exists")
             # Revoking an unqueued binding blocks retry without deleting files
             attempts["n"] = 0
             with self.assertRaises(RuntimeError):
@@ -188,6 +192,33 @@ class TestRoutinePRHardening(unittest.TestCase):
             res_ok = ctrl.process_queued_event("bind_hold_keep", "ev_hk_ready", SHA2)
             self.assertEqual(res_ok["action"], "merged")
             self.assertEqual(calls, [SHA2])
+
+
+            # Label-only hold survives check_completed and non-bool/None draft/hold_labels RPC payloads until explicit clear
+            ctrl.register_assigned_pr_handoff(
+                RoutinePRBinding("bind_lbl_hold", "design-ref", "sovereignworks/sov-control", 22, "main", SHA1, ("test",)),
+                event_id="ev_lh0",
+            )
+            r_lbl = ctrl.dispatch_rpc({
+                "op": "event", "event_id": "ev_lh_set", "event_kind": "pr_updated",
+                "repo": "sovereignworks/sov-control", "pr_number": 22, "head_sha": SHA1, "base_ref": "main",
+                "draft": False, "hold_labels": ["hold"],
+            })
+            self.assertEqual(r_lbl["reason"], "hold_label_present:hold")
+            for bad_ev in (
+                {"op": "event", "event_id": "ev_lh_chk", "event_kind": "check_completed", "repo": "sovereignworks/sov-control", "pr_number": 22, "head_sha": SHA1, "base_ref": "main"},
+                {"op": "event", "event_id": "ev_lh_none", "event_kind": "pr_updated", "repo": "sovereignworks/sov-control", "pr_number": 22, "head_sha": SHA1, "base_ref": "main", "draft": None, "hold_labels": None},
+            ):
+                r_kept = ctrl.dispatch_rpc(bad_ev)
+                self.assertFalse(r_kept["dispatched"])
+                self.assertEqual(r_kept["reason"], "hold_label_present:hold")
+            r_lbl_clear = ctrl.dispatch_rpc({
+                "op": "event", "event_id": "ev_lh_clr", "event_kind": "pr_updated",
+                "repo": "sovereignworks/sov-control", "pr_number": 22, "head_sha": SHA1, "base_ref": "main",
+                "draft": False, "hold_labels": [],
+            })
+            self.assertTrue(r_lbl_clear["dispatched"])
+            self.assertEqual(ctrl.get_target_status("bind_lbl_hold")["hold_reason"], "")
 
 
 if __name__ == "__main__":

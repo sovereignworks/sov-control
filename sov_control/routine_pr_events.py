@@ -132,17 +132,17 @@ def default_agile_repair_router(agile: Any) -> Callable[[dict[str, Any]], dict[s
     def _route(payload: dict[str, Any]) -> dict[str, Any]:
         owner, op_key = str(payload["engineering_owner"]), str(payload.get("idempotency_key") or f"{payload['binding_id']}:{payload['head_sha']}:{payload['reason']}")
         ref_id = f"rpr:{hashlib.sha256(op_key.encode()).hexdigest()[:24]}"
-        if not isinstance((existing := agile.rpc("list_handoffs", recipient=owner, ref_id=ref_id, limit=1)), list):
-            raise RailViolation("agile_handoff_check_failed", f"Unexpected list_handoffs result: {type(existing).__name__}")
+        if not isinstance((existing := agile.rpc("list_handoffs", recipient=owner, ref_id=ref_id, limit=1)), list) or (existing and (not isinstance(existing[0], dict) or not isinstance(existing[0].get("id"), str) or not existing[0]["id"].strip())):
+            raise RailViolation("agile_handoff_check_failed", f"Invalid list_handoffs result: {existing!r}")
         if existing:
-            return {"delivery_kind": "pending_engineering_handoff", "deduplicated": True, "ref_id": ref_id, "handoff_id": str((existing[0] or {}).get("id") or "")}
+            return {"delivery_kind": "pending_engineering_handoff", "deduplicated": True, "ref_id": ref_id, "handoff_id": existing[0]["id"].strip()}
         if not isinstance((posted := agile.rpc(
             "post_handoff", recipient=owner, ref_id=ref_id, needs_human_approval=False,
             topic=f"Routine PR repair pending engineering: {payload['repo']}#{payload['pr_number']}",
             body=f"Pending engineering repair handoff only (no worker started, no approval granted). repo={payload['repo']} pr=#{payload['pr_number']} head={payload['head_sha']} reason={payload['reason']} action={payload['action']} binding={payload['binding_id']} design_ref={payload['design_approval_ref']} op_key={op_key}",
-        )), dict) or not str(posted.get("id") or "").strip():
+        )), dict) or not isinstance((pid := posted.get("id")), str) or not pid.strip():
             raise RailViolation("agile_handoff_post_failed", f"Unexpected post_handoff result: {posted!r}")
-        return {"delivery_kind": "pending_engineering_handoff", "deduplicated": False, "ref_id": ref_id, "handoff_id": str(posted["id"])}
+        return {"delivery_kind": "pending_engineering_handoff", "deduplicated": False, "ref_id": ref_id, "handoff_id": pid.strip()}
 
     return _route
 
@@ -183,10 +183,12 @@ class RoutinePREventController:
                 if not ((ex := self._read(bpath, bid)).get("active") and not ex.get("seen_event_ids") and idx.get(pr_key) == bid and all(ex.get(k) == rec[k] for k in _BINDING_MATCH_KEYS)):
                     raise RailViolation("routine_pr_binding_exists", f"Binding {bid} already exists.")
             else:
+                if (prev_bid := str(idx.get(pr_key) or "")) and prev_bid != bid and (prev_p := self._paths(prev_bid)[0]).is_file() and (prev_rec := self._read(prev_p, prev_bid)).get("active") and not (prev_rec.get("last_reconcile") or {}).get("merged"):
+                    raise RailViolation("routine_pr_binding_exists", f"PR {pr_key} already has active binding {prev_bid}.")
                 atomic_write_json(bpath, rec)
                 atomic_write_json(idx_p, {**idx, pr_key: bid})
                 append_audit_jsonl(self.audit_path, {"event": "routine_pr_bound", "binding_id": bid, "design_approval_ref": rec["design_approval_ref"], "repo": rec["repo"], "pr_number": rec["pr_number"]})
-        return self.ingest_pr_event(RoutinePREvent(event_id=rec["initial_event_id"], event_kind="pr_handoff", repo=rec["repo"], pr_number=rec["pr_number"], head_sha=rec["head_sha"], base_ref=rec["base_ref"]))
+        return self.ingest_pr_event(RoutinePREvent(event_id=rec["initial_event_id"], event_kind="pr_handoff", repo=rec["repo"], pr_number=rec["pr_number"], head_sha=rec["head_sha"], base_ref=rec["base_ref"]), binding_id=bid)
 
     def revoke_binding(self, binding_id: str, *, reason: str = "scope_revoked") -> dict[str, Any]:
         """Revoke scope so subsequent events fail closed without review or merge."""
@@ -199,9 +201,8 @@ class RoutinePREventController:
 
     def get_target_status(self, binding_id: str) -> dict[str, Any]:
         """Authoritative readback of bound target, last reconciliation, and routed repairs."""
-        rec = self._read(self._paths(binding_id)[0], binding_id)
         return {
-            **{k: rec[k] for k in ("binding_id", "design_approval_ref", "repo", "pr_number", "base_ref", "head_sha", "author_family", "engineering_owner")},
+            **{k: (rec := self._read(self._paths(binding_id)[0], binding_id))[k] for k in ("binding_id", "design_approval_ref", "repo", "pr_number", "base_ref", "head_sha", "author_family", "engineering_owner")},
             "active": bool(rec["active"]), "revoked_reason": str(rec.get("revoked_reason") or ""), "hold_reason": str(rec.get("hold_reason") or ""),
             "required_ci_checks": list(rec["required_ci_checks"]), "merged": bool((last := rec.get("last_reconcile") or {}).get("merged")), "merge_sha": str(last.get("merge_sha") or ""),
             "deploy_skipped": True, "last_reconcile": last or None, "pending_repairs": dict(rec.get("pending_repairs") or {}), "routed_repairs": dict(rec.get("routed_repairs") or {}), "event_history": list(rec.get("event_history") or []),
@@ -224,8 +225,9 @@ class RoutinePREventController:
             "event": lambda: self.ingest_pr_event(RoutinePREvent(
                 event_id=str(args.get("event_id", "")), event_kind=ek, repo=str(args.get("repo", "")),
                 pr_number=int(args.get("pr_number", 0)), head_sha=str(args.get("head_sha", "")), base_ref=str(args.get("base_ref", "")),
-                draft=bool(args.get("draft", False)), hold_labels=tuple(str(x) for x in (args.get("hold_labels") or ())),
-                pr_state_authoritative=(ek in ("pr_handoff", "pr_updated") and "draft" in args and "hold_labels" in args),
+                draft=(args["draft"] if isinstance(args.get("draft"), bool) else False),
+                hold_labels=(tuple(str(x) for x in args["hold_labels"]) if isinstance(args.get("hold_labels"), (list, tuple)) else ()),
+                pr_state_authoritative=(ek in ("pr_handoff", "pr_updated") and isinstance(args.get("draft"), bool) and isinstance(args.get("hold_labels"), (list, tuple))),
             )),
             "revoke": lambda: self.revoke_binding(str(args.get("binding_id", "")), reason=str(args.get("reason", "scope_revoked"))),
             "status": lambda: self.get_target_status(str(args.get("binding_id", ""))),
@@ -245,10 +247,10 @@ class RoutinePREventController:
             return "held", f"base_ref_mismatch:{ev['base_ref']}!={rec['base_ref']}", True
         return ("held", hr, True) if ((hr := str(rec.get("hold_reason") or "")) and not hr.startswith("repair_router_unconfigured:") and not ev["pr_state_authoritative"]) else None
 
-    def ingest_pr_event(self, event: RoutinePREvent) -> dict[str, Any]:
+    def ingest_pr_event(self, event: RoutinePREvent, *, binding_id: str | None = None) -> dict[str, Any]:
         """Validate event against bound scope, deduplicate, and dispatch via control_jobs queue."""
         ev, idx = _validate_event(event), (json.loads(idx_p.read_text(encoding="utf-8")) if (idx_p := self.root / "_pr_index.json").is_file() else {})
-        if not (bid := str(idx.get(f"{ev['repo'].lower()}#{int(ev['pr_number'])}") or "") if isinstance(idx, dict) else ""):
+        if not (bid := binding_id or str(idx.get(f"{ev['repo'].lower()}#{int(ev['pr_number'])}") or "")):
             return {"dispatched": False, "reason": "unbound_pr", "repo": ev["repo"], "pr_number": ev["pr_number"], "deploy_skipped": True}
         bpath, lock = self._paths(bid)
         with file_lock(lock):

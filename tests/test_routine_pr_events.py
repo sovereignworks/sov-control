@@ -44,8 +44,8 @@ class _DummyAgile:
         return []
 
 
-def _make_binding(bid: str = "bind_ctrl_16", *, head_sha: str = SHA1) -> RoutinePRBinding:
-    return RoutinePRBinding(bid, "design-approved-20261215-sgh2", "sovereignworks/sov-control", 16, "main", head_sha, ("test",), "google", "neon")
+def _make_binding(bid: str = "bind_ctrl_16", *, head_sha: str = SHA1, pr_number: int = 16) -> RoutinePRBinding:
+    return RoutinePRBinding(bid, "design-approved-20261215-sgh2", "sovereignworks/sov-control", pr_number, "main", head_sha, ("test",), "google", "neon")
 
 
 class TestRoutinePREventReplay(unittest.TestCase):
@@ -267,22 +267,22 @@ class TestRoutinePREventReplay(unittest.TestCase):
 
             ctrl = RoutinePREventController(state_dir=root / "state", audit_path=root / "audit.jsonl", reconciler=rec_fn, repair_router=routed.append, enqueue_fn=lambda b, e, s: f"wf_{e}")
             # Revoked, held (draft), and head-changed bindings skip dispatch fail-closed
-            ctrl.register_assigned_pr_handoff(_make_binding("bind_rev_pre"), event_id="ev_rp1")
+            ctrl.register_assigned_pr_handoff(_make_binding("bind_rev_pre", pr_number=16), event_id="ev_rp1")
             p_rev = ctrl.process_queued_event("bind_rev_pre", "ev_rp1", SHA1, invoke_router=False)["_pending_repair"]
             ctrl.revoke_binding("bind_rev_pre", reason="revoked_before_dispatch")
             self.assertFalse(ctrl.dispatch_pending_repair(p_rev))
-            ctrl.register_assigned_pr_handoff(_make_binding("bind_hold_pre"), event_id="ev_hp1")
+            ctrl.register_assigned_pr_handoff(_make_binding("bind_hold_pre", pr_number=17), event_id="ev_hp1")
             p_hold = ctrl.process_queued_event("bind_hold_pre", "ev_hp1", SHA1, invoke_router=False)["_pending_repair"]
-            ctrl.ingest_pr_event(RoutinePREvent("ev_hp_draft", "pr_updated", "sovereignworks/sov-control", 16, SHA1, "main", draft=True))
+            ctrl.ingest_pr_event(RoutinePREvent("ev_hp_draft", "pr_updated", "sovereignworks/sov-control", 17, SHA1, "main", draft=True))
             self.assertFalse(ctrl.dispatch_pending_repair(p_hold))
-            ctrl.register_assigned_pr_handoff(_make_binding("bind_head_pre"), event_id="ev_hd1")
+            ctrl.register_assigned_pr_handoff(_make_binding("bind_head_pre", pr_number=18), event_id="ev_hd1")
             p_head = ctrl.process_queued_event("bind_head_pre", "ev_hd1", SHA1, invoke_router=False)["_pending_repair"]
-            ctrl.ingest_pr_event(RoutinePREvent("ev_hd2", "repair_pushed", "sovereignworks/sov-control", 16, SHA2, "main"))
+            ctrl.ingest_pr_event(RoutinePREvent("ev_hd2", "repair_pushed", "sovereignworks/sov-control", 18, SHA2, "main"))
             self.assertFalse(ctrl.dispatch_pending_repair(p_head))
             self.assertEqual(routed, [])
 
             # Concurrent dispatch with Barrier(3) + replay -> serialized under lock, invoked once with deterministic key
-            ctrl.register_assigned_pr_handoff(_make_binding("bind_idem"), event_id="ev_id1")
+            ctrl.register_assigned_pr_handoff(_make_binding("bind_idem", pr_number=19), event_id="ev_id1")
             p_idem = ctrl.process_queued_event("bind_idem", "ev_id1", SHA1, invoke_router=False)["_pending_repair"]
             results: list[bool] = []
             barrier = threading.Barrier(3)
