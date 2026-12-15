@@ -34,8 +34,12 @@ path = "sov_control.bounded_worker"
 depends_on = ["sov_control.models", "sov_control.bounded_tools"]
 
 [[modules]]
+path = "sov_control.routine_pr_events"
+depends_on = ["sov_control.models"]
+
+[[modules]]
 path = "sov_control.workflow_backend"
-depends_on = ["sov_control.models", "sov_control.state_machine", "sov_control.bounded_worker"]
+depends_on = ["sov_control.models", "sov_control.state_machine", "sov_control.bounded_worker", "sov_control.routine_pr_events"]
 
 [[modules]]
 path = "sov_control.jobs"

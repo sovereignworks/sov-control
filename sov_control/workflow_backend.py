@@ -32,6 +32,7 @@ from .models import (
     require_positive_int,
     validate_identifier,
 )
+from .routine_pr_events import register_routine_pr_workflow
 from .state_machine import ControlPlane
 
 StageRunner = Callable[[str, dict[str, Any]], dict[str, Any]]
@@ -355,12 +356,13 @@ def _ensure_workflows_registered(dbos_cls: Any) -> dict[str, Any]:
             _safe_audit_failure(program, "blueprint", err)
             return {"status": "failed", "program": program, "kind": "blueprint", "meta": meta, "results": results, "error": err}
 
-    _WORKFLOWS["chungus"] = chungus_workflow
-    _WORKFLOWS["sprint_review"] = sprint_review_workflow
-    _WORKFLOWS["blueprint"] = blueprint_workflow
-    _WORKFLOWS["bounded_coding"] = register_bounded_coding_workflow(
-        dbos_cls, _require_backend, audit_job_finish_step, _safe_audit_failure, _sanitize_value,
-    )
+    _WORKFLOWS.update({
+        "chungus": chungus_workflow,
+        "sprint_review": sprint_review_workflow,
+        "blueprint": blueprint_workflow,
+        "bounded_coding": register_bounded_coding_workflow(dbos_cls, _require_backend, audit_job_finish_step, _safe_audit_failure, _sanitize_value),
+        "routine_pr": register_routine_pr_workflow(dbos_cls, _require_backend, _sanitize_value),
+    })
     return _WORKFLOWS
 
 
