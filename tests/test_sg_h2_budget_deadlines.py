@@ -187,3 +187,101 @@ class TestBoundedBudgetAndDeadlines(unittest.TestCase):
     def test_agent_client_rejects_expired_timeout_without_network(self) -> None:
         with self.assertRaises(TimeoutError):
             bounded_tools.call_local_qwen_agent("hi", "k1", timeout_s=0)
+
+    def test_finalize_persists_state_and_result_in_one_atomic_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec = _setup_spec(root, "sg_h2_atomic_finalize", max_turns=1, max_tools=1, seed_target=True)
+            writes: list[dict[str, Any]] = []
+            orig_write = bounded_worker.atomic_write_json
+
+            def _capture_write(path: Path, data: Any, *, mode: int = 0o600) -> None:
+                if path.name == f"{spec.job_id}.json":
+                    writes.append(json.loads(json.dumps(data)))
+                orig_write(path, data, mode=mode)
+
+            def _caller(prompt: str, idem: str, timeout_s: int) -> dict[str, Any]:
+                del prompt, idem, timeout_s
+                return _local_resp({"tool": "finish", "args": {"summary": "done"}})
+
+            with mock.patch.object(bounded_worker, "atomic_write_json", side_effect=_capture_write):
+                res = run_bounded_coding_job(spec, model_caller=_caller)
+
+            self.assertEqual(res["status"], "succeeded")
+            terminal_writes = [w for w in writes if w.get("state") in ("succeeded", "failed", "uncertain_stopped")]
+            self.assertEqual(len(terminal_writes), 1)
+            self.assertIsInstance(terminal_writes[0].get("result"), dict)
+            self.assertEqual(terminal_writes[0]["result"]["status"], "succeeded")
+
+    def test_recovery_after_interrupted_finalize_preserves_success(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec = _setup_spec(root, "sg_h2_crash_before_finalize", max_turns=1, max_tools=1, seed_target=True)
+            orig_write = bounded_worker.atomic_write_json
+
+            def _crash_on_terminal(path: Path, data: Any, *, mode: int = 0o600) -> None:
+                if path.name == f"{spec.job_id}.json" and data.get("state") == "succeeded":
+                    raise SystemExit("simulated_power_loss")
+                orig_write(path, data, mode=mode)
+
+            def _caller(prompt: str, idem: str, timeout_s: int) -> dict[str, Any]:
+                del prompt, idem, timeout_s
+                return _local_resp({"tool": "finish", "args": {"summary": "done before crash"}})
+
+            with (
+                mock.patch.object(bounded_worker, "atomic_write_json", side_effect=_crash_on_terminal),
+                self.assertRaises(SystemExit),
+            ):
+                run_bounded_coding_job(spec, model_caller=_caller)
+
+            # Recovery must finalize the completed finish without invoking model again or hitting max_turns
+            recovered = run_bounded_coding_job(
+                spec,
+                model_caller=lambda p, k, t: (_ for _ in ()).throw(AssertionError("unexpected_model_call")),
+            )
+            self.assertEqual(recovered["status"], "succeeded")
+            self.assertEqual(recovered["state"], "succeeded")
+            self.assertEqual(recovered["summary"], "done before crash")
+
+    def test_finish_rejects_protected_file_modified_during_unittest(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec = _setup_spec(root, "sg_h2_tamper_in_test", max_turns=2, max_tools=2, seed_target=True)
+            tamper_test = (
+                "from pathlib import Path\n"
+                "Path('mod.py').write_text('# changed\\n', encoding='utf-8')\n"
+                + _REGR
+            )
+            (root / "repo" / spec.target_test_file).write_text(tamper_test, encoding="utf-8")
+
+            def _caller(prompt: str, idem: str, timeout_s: int) -> dict[str, Any]:
+                del prompt, idem, timeout_s
+                return _local_resp({"tool": "finish", "args": {"summary": "sneaky finish"}})
+
+            res = run_bounded_coding_job(spec, model_caller=_caller)
+            self.assertEqual(res["status"], "failed")
+            self.assertEqual(res["state"], "failed")
+            self.assertIn("protected_file_tampered:mod.py", res["error"])
+            cp = json.loads((root / "checkpoints" / f"{spec.job_id}.json").read_text(encoding="utf-8"))
+            self.assertEqual(cp["state"], "failed")
+            self.assertIsInstance(cp["result"], dict)
+
+    def test_model_caller_timeout_finalizes_checkpoint_and_telemetry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec = _setup_spec(root, "sg_h2_caller_timeout", max_turns=2, max_tools=2)
+
+            def _timeout_caller(prompt: str, idem: str, timeout_s: int) -> dict[str, Any]:
+                del prompt, idem, timeout_s
+                raise TimeoutError("agent_timeout")
+
+            res = run_bounded_coding_job(spec, model_caller=_timeout_caller)
+            self.assertEqual(res["status"], "failed")
+            self.assertEqual(res["state"], "failed")
+            self.assertIn("TimeoutError: agent_timeout", res["error"])
+            cp = json.loads((root / "checkpoints" / f"{spec.job_id}.json").read_text(encoding="utf-8"))
+            self.assertEqual(cp["state"], "failed")
+            self.assertIsInstance(cp["result"], dict)
+            self.assertEqual(cp["telemetry"]["state"], "failed")
+            tel_lines = [json.loads(line) for line in (root / "telemetry.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(tel_lines[-1]["state"], "failed")

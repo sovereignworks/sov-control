@@ -314,6 +314,7 @@ class ScopedBoundedTools:
         if not target.is_file():
             return {"ok": False, "finished": False, "error": f"missing_target_test_file:{self.target_test_file}"}
         res = self.run_unittest(timeout_s=timeout_s)
+        self.assert_protected_intact()
         if not res["ok"]:
             return {"ok": False, "finished": False, "error": "tests_failing", "test_result": res}
         if int(res.get("tests_ran", 0)) < 6:

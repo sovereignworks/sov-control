@@ -122,8 +122,16 @@ def _finalize(
     summary: str = "",
     test_result: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    state["state"] = final_state
-    tel = _persist_state(spec, state, progress=True)
+    now = _epoch_s()
+    tel = emit_telemetry(
+        Path(spec.telemetry_path),
+        job_id=spec.job_id,
+        generation=int(state["generation"]),
+        heartbeat_at=now,
+        progress_at=now,
+        deadline_at=int(state["budget"]["deadline_at"]),
+        state=final_state,
+    )
     calls = state["usage"]["calls"]
     result = {
         "status": status,
@@ -150,6 +158,8 @@ def _finalize(
         "results": [test_result] if test_result else [],
         "meta": {"target_test_file": spec.target_test_file, "generation": int(state["generation"]), "state": final_state},
     }
+    state["state"] = final_state
+    state["telemetry"] = tel
     state["result"] = result
     atomic_write_json(_checkpoint_path(spec), state, mode=0o600)
     return result
@@ -286,6 +296,17 @@ def _step_turn(
     return None
 
 
+def _recover_completed_finish(spec: BoundedJobSpec, state: dict[str, Any], repo_dir: Path) -> dict[str, Any] | None:
+    if not state.get("history") or _epoch_s() >= int(state["budget"]["deadline_at"]):
+        return None
+    last = state["history"][-1]
+    lres = last.get("result") if isinstance(last, dict) else None
+    if not (isinstance(last, dict) and last.get("tool") == "finish" and isinstance(lres, dict) and lres.get("finished")):
+        return None
+    tr = lres.get("test_result") if isinstance(lres.get("test_result"), dict) else None
+    return _finalize(spec, state, status="succeeded", final_state="succeeded", summary=str(lres.get("summary") or ""), test_result=tr, repo_dir=repo_dir)
+
+
 def run_bounded_coding_job(spec: BoundedJobSpec, *, model_caller: ModelCaller | None = None) -> dict[str, Any]:
     """Execute or safely recover one bounded local coding job with immutable budget and effect journal."""
     repo_dir = Path(spec.repo_path).resolve()
@@ -297,18 +318,26 @@ def run_bounded_coding_job(spec: BoundedJobSpec, *, model_caller: ModelCaller | 
     state["generation"] = int(state.get("generation", 0)) + 1
     if (uncertain_err := _recovery_uncertainty_error(state, repo_dir)) is not None:
         return _finalize(spec, state, status="failed", final_state="uncertain_stopped", error=uncertain_err, repo_dir=repo_dir)
+    if (recovered := _recover_completed_finish(spec, state, repo_dir)) is not None:
+        return recovered
     state["state"] = "running"
     _persist_state(spec, state, progress=False)
     tools = ScopedBoundedTools(repo_dir, protected=spec.protected_files, target_test_file=spec.target_test_file)
     caller: ModelCaller = model_caller or (
         lambda prompt, idem, timeout_s: call_local_qwen_agent(prompt, idem, timeout_s, agent_url=spec.agent_url, agent_token_file=spec.agent_token_file)
     )
-    while True:
-        if (b_err := _next_turn_budget_error(state)) is not None:
-            return _finalize(spec, state, status="failed", final_state="failed", error=b_err, repo_dir=repo_dir)
-        terminal = _step_turn(spec, state, tools, caller, repo_dir)
-        if terminal is not None:
-            return terminal
+    try:
+        while True:
+            if (b_err := _next_turn_budget_error(state)) is not None:
+                return _finalize(spec, state, status="failed", final_state="failed", error=b_err, repo_dir=repo_dir)
+            terminal = _step_turn(spec, state, tools, caller, repo_dir)
+            if terminal is not None:
+                return terminal
+    except Exception as exc:  # noqa: BLE001
+        if type(exc).__module__.startswith("dbos"):
+            raise
+        err = f"{type(exc).__name__}: {exc}"[:300]
+        return _finalize(spec, state, status="failed", final_state="failed", error=err, repo_dir=repo_dir)
 
 
 def register_bounded_coding_workflow(
