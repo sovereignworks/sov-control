@@ -29,23 +29,23 @@ MERGE_SHA = "c" * 40
 
 
 class _DummyAgile:
+    def __init__(self) -> None:
+        self.handoffs: list[dict[str, Any]] = []
+        self.post_calls = 0
+
     def rpc(self, op: str, **args: Any) -> Any:
-        del op, args
+        if op == "list_handoffs":
+            return [h for h in self.handoffs if h["recipient"] == args.get("recipient") and h["ref_id"] == args.get("ref_id")][: int(args.get("limit", 50))]
+        if op == "post_handoff":
+            self.post_calls += 1
+            rec = {"id": f"ho_{self.post_calls}", **args}
+            self.handoffs.append(rec)
+            return rec
         return []
 
 
 def _make_binding(bid: str = "bind_ctrl_16", *, head_sha: str = SHA1) -> RoutinePRBinding:
-    return RoutinePRBinding(
-        binding_id=bid,
-        design_approval_ref="design-approved-20261215-sgh2",
-        repo="sovereignworks/sov-control",
-        pr_number=16,
-        base_ref="main",
-        head_sha=head_sha,
-        required_ci_checks=("test",),
-        author_family="google",
-        engineering_owner="neon",
-    )
+    return RoutinePRBinding(bid, "design-approved-20261215-sgh2", "sovereignworks/sov-control", 16, "main", head_sha, ("test",), "google", "neon")
 
 
 class TestRoutinePREventReplay(unittest.TestCase):
@@ -65,12 +65,7 @@ class TestRoutinePREventReplay(unittest.TestCase):
                     return {"ok": False, "action": "changes_requested_routed", "reason": "changes_requested", "head_sha": binding["head_sha"], "merged": False, "deploy_skipped": True}
                 return {"ok": True, "action": "merged", "reason": "routine_pr_merged", "head_sha": binding["head_sha"], "merged": True, "merge_sha": MERGE_SHA, "deploy_skipped": True}
 
-            ctrl = RoutinePREventController(
-                state_dir=root / "state",
-                audit_path=root / "audit.jsonl",
-                reconciler=_reconciler,
-                repair_router=routed_repairs.append,
-            )
+            ctrl = RoutinePREventController(state_dir=root / "state", audit_path=root / "audit.jsonl", reconciler=_reconciler, repair_router=routed_repairs.append)
 
             # 1. Normal assigned PR handoff -> waits for CI
             r_handoff = ctrl.register_assigned_pr_handoff(_make_binding(), event_id="ev_handoff_1")
@@ -120,8 +115,7 @@ class TestRoutinePREventReplay(unittest.TestCase):
             root = Path(td)
             calls: list[str] = []
             ctrl = RoutinePREventController(
-                state_dir=root / "state",
-                audit_path=root / "audit.jsonl",
+                state_dir=root / "state", audit_path=root / "audit.jsonl",
                 reconciler=lambda b: (calls.append(b["head_sha"]), {"ok": True, "action": "waiting", "merged": False, "deploy_skipped": True})[1],
             )
             ctrl.register_assigned_pr_handoff(_make_binding("bind_guard"), event_id="ev_init")
@@ -169,17 +163,18 @@ class TestRoutinePREventReplay(unittest.TestCase):
                     raise RuntimeError("dbos_transient_error")
                 return "rpr_wf_retry_ok"
 
-            ctrl = RoutinePREventController(
-                state_dir=root / "state",
-                audit_path=root / "audit.jsonl",
-                reconciler=lambda b: {"ok": True, "action": "waiting", "merged": False, "deploy_skipped": True},
-                enqueue_fn=_flaky_enqueue,
-            )
+            ctrl = RoutinePREventController(state_dir=root / "state", audit_path=root / "audit.jsonl", reconciler=lambda b: {"ok": True, "action": "waiting", "merged": False, "deploy_skipped": True}, enqueue_fn=_flaky_enqueue)
+            handoff_args = {
+                "op": "handoff", "binding_id": "bind_retry", "design_approval_ref": "design-approved-20261215-sgh2",
+                "repo": "sovereignworks/sov-control", "pr_number": 16, "base_ref": "main", "head_sha": SHA1,
+                "required_ci_checks": ["test"], "author_family": "google", "engineering_owner": "neon", "event_id": "ev_flaky",
+            }
             with self.assertRaises(RuntimeError):
-                ctrl.register_assigned_pr_handoff(_make_binding("bind_retry"), event_id="ev_flaky")
-            retried = ctrl.ingest_pr_event(RoutinePREvent("ev_flaky", "pr_handoff", "sovereignworks/sov-control", 16, SHA1, "main"))
+                ctrl.dispatch_rpc(handoff_args)
+            retried = ctrl.dispatch_rpc(handoff_args)
             self.assertTrue(retried["dispatched"])
             self.assertEqual(retried["workflow_id"], "rpr_wf_retry_ok")
+            self.assertEqual(attempts["n"], 2)
 
     def test_stale_check_event_cannot_roll_back_newer_head_revision(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -187,8 +182,7 @@ class TestRoutinePREventReplay(unittest.TestCase):
             queued: list[tuple[str, str, str]] = []
             reconciled_shas: list[str] = []
             ctrl = RoutinePREventController(
-                state_dir=root / "state",
-                audit_path=root / "audit.jsonl",
+                state_dir=root / "state", audit_path=root / "audit.jsonl",
                 reconciler=lambda b: (reconciled_shas.append(b["head_sha"]), {"ok": True, "action": "merged", "merged": True, "merge_sha": MERGE_SHA, "deploy_skipped": True})[1],
                 enqueue_fn=lambda bid, eid, sha: (queued.append((bid, eid, sha)), f"wf_{eid}")[1],
             )
@@ -393,17 +387,29 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
                 )
                 rkey, deadline = f"{SHA1}:changes_requested", time.monotonic() + 25.0
 
-                # 1. Actual default adapter path (repair_router=None): visible hold + pending_repairs + repair_dispatched=False
-                self.assertIsNone(backend.routine_pr_controller.repair_router)
+                # 1. Actual default DBOSControlBackend path: idempotent Agile Inbox pending_engineering_handoff (never claims worker/approval)
+                self.assertIsNotNone(backend.routine_pr_controller.repair_router)
                 st_code, resp = self._handoff_mcp(control, jobs, "bind_def", 18, "ev_def_1")
                 self.assertEqual(st_code, 200, resp)
                 wf_def_id = json.loads(resp["result"]["content"][0]["text"])["workflow_id"]
                 wf_def_res = backend._dbos.retrieve_workflow(wf_def_id).get_result()
-                self.assertFalse(wf_def_res["repair_dispatched"])
+                self.assertTrue(wf_def_res["repair_dispatched"])
                 st_def = backend.routine_pr_controller.get_target_status("bind_def")
-                self.assertEqual(st_def["hold_reason"], f"repair_router_unconfigured:{rkey}")
-                self.assertEqual(st_def["routed_repairs"], {})
-                self.assertEqual(st_def["pending_repairs"][rkey]["idempotency_key"], f"bind_def:{rkey}")
+                self.assertEqual(st_def["hold_reason"], "")
+                self.assertEqual(st_def["pending_repairs"], {})
+                self.assertEqual(st_def["routed_repairs"][rkey]["delivery_kind"], "pending_engineering_handoff")
+                self.assertEqual(control.agile.post_calls, 1)  # type: ignore[attr-defined]
+                self.assertIn("no worker started, no approval granted", control.agile.handoffs[0]["body"])  # type: ignore[attr-defined]
+                # Missing routing (repair_router=None) still visibly holds on real DBOS queue
+                backend.routine_pr_controller.repair_router = None
+                st_u, resp_u = self._handoff_mcp(control, jobs, "bind_unrouted", 20, "ev_unr_1")
+                self.assertEqual(st_u, 200, resp_u)
+                wf_u_id = json.loads(resp_u["result"]["content"][0]["text"])["workflow_id"]
+                self.assertFalse(backend._dbos.retrieve_workflow(wf_u_id).get_result()["repair_dispatched"])
+                st_unr = backend.routine_pr_controller.get_target_status("bind_unrouted")
+                self.assertEqual(st_unr["hold_reason"], f"repair_router_unconfigured:{rkey}")
+                self.assertEqual(st_unr["routed_repairs"], {})
+                self.assertEqual(st_unr["pending_repairs"][rkey]["idempotency_key"], f"bind_unrouted:{rkey}")
 
                 # 2. Interrupted handoff starting from clean binding (no prior pending_repairs): enqueue succeeds then crashes -> recovery reconciles deduplicated=True
                 enqueued: list[dict[str, Any]] = []
