@@ -57,6 +57,7 @@ TOOL_CATALOG: list[dict[str, Any]] = [
     {"name": "build_after_action", "description": "Run live 0-token Living Oracle evaluate + render After-Action HTML5 Report URL (transitions to AFTER_ACTION_REVIEW when all stories verified).", "inputSchema": {"type": "object", "required": ["program"], "properties": {"program": {"type": "string"}, "evidence_json_path": {"type": "string"}, "finalize": {"type": "boolean"}}}},
     {"name": "submit_sprint_review", "description": "Launch async Stage 8 spec & backlog re-evaluation (blocked unless After-Action exists and 0 NEEDS SIGN-OFF Oracle amendments remain).", "inputSchema": {"type": "object", "required": ["program", "human_feedback"], "properties": {"program": {"type": "string"}, "human_feedback": {"type": "string"}, "reeval_specs": {"type": "boolean"}}}},
     {"name": "confirm_approval", "description": "Confirm or reject a pending sprint_start, pillar_signoff, or oracle_resolution approval_id with the user's verbatim approval note (human scope, or cockpit when --allow-cockpit-confirm is enabled).", "inputSchema": {"type": "object", "required": ["approval_id", "decision", "reviewer", "note"], "properties": {"approval_id": {"type": "string"}, "decision": {"type": "string", "enum": ["approve", "reject"]}, "reviewer": {"type": "string"}, "note": {"type": "string"}}}},
+    {"name": "dispatch_routine_pr", "description": "Bind assigned PR handoff, ingest check/repair event, revoke scope, or read target status via control_jobs queue (no deploy, no bulk scan).", "inputSchema": {"type": "object", "required": ["op"], "properties": {"op": {"type": "string", "enum": ["handoff", "event", "revoke", "status"]}}}},
 ]
 
 COCKPIT_CONFIRM_TOOLS = frozenset({"confirm_approval", "resume_paused_sprint"})
@@ -189,19 +190,15 @@ def dispatch_tool(
         raw_pillars = args.get("pillars")
         if raw_pillars is not None and not isinstance(raw_pillars, list):
             raise RailViolation("invalid_argument_type", "Argument 'pillars' must be a list of pillar names.")
-        prog_val = args.get("program")
-        summary_val = args.get("summary")
         return control.request_pillar_approval(
-            program=prog_val if isinstance(prog_val, str) else "",
+            program=str(args["program"]) if isinstance(args.get("program"), str) else "",
             pillars=raw_pillars,
-            summary=summary_val if isinstance(summary_val, str) else "",
+            summary=str(args["summary"]) if isinstance(args.get("summary"), str) else "",
         )
     if name == "get_job":
         return jobs.get_job(str(args.get("job_id") or ""))
     if name == "generate_pre_sprint_preview":
-        raw_seed = args.get("seed")
-        seed: dict[str, Any] = raw_seed if isinstance(raw_seed, dict) else {}
-        return control.generate_pre_sprint_preview(program=str(args.get("program") or ""), sprint_id=str(args.get("sprint_id") or ""), seed=seed)
+        return control.generate_pre_sprint_preview(program=str(args.get("program") or ""), sprint_id=str(args.get("sprint_id") or ""), seed=args["seed"] if isinstance(args.get("seed"), dict) else {})
     if name == "request_sprint_approval":
         return control.request_sprint_approval(
             program=str(args.get("program") or ""),
@@ -237,6 +234,10 @@ def _dispatch_mcp_call(
 ) -> dict[str, Any]:
     if scope == SPECIALIST_SCOPE:
         return dispatch_specialist_scope(specialist_bridge, scope=scope, principal=principal, name=name, args=args)
+    if name == "dispatch_routine_pr":
+        if (ctrl := getattr(jobs.workflow_backend, "routine_pr_controller", None)) is None:
+            raise RailViolation("routine_pr_backend_unavailable", "DBOS routine PR controller is not configured.")
+        return ctrl.dispatch_rpc(args)
     return dispatch_tool(control, jobs, scope=scope, principal=principal, name=name, args=args)
 
 

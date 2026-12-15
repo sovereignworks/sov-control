@@ -9,11 +9,12 @@ from pathlib import Path
 from typing import Any
 
 from sov_control.clients import BundleGallery, ContractInspector
+from sov_control.jobs import JobManager
+from sov_control.mcp_server import handle_mcp_payload
 from sov_control.routine_pr_events import (
     RoutinePRBinding,
     RoutinePREvent,
     RoutinePREventController,
-    attach_routine_pr_controller,
 )
 from sov_control.state_machine import ControlPlane
 from sov_control.workflow_backend import DBOSControlBackend
@@ -152,6 +153,95 @@ class TestRoutinePREventReplay(unittest.TestCase):
             self.assertFalse(st["active"])
             self.assertEqual(st["revoked_reason"], "mark_paused_scope")
 
+    def test_enqueue_failure_rolls_back_event_id_and_allows_retry(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            attempts = {"n": 0}
+
+            def _flaky_enqueue(bid: str, eid: str, sha: str) -> str:
+                del bid, eid, sha
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise RuntimeError("dbos_transient_error")
+                return "rpr_wf_retry_ok"
+
+            ctrl = RoutinePREventController(
+                state_dir=root / "state",
+                audit_path=root / "audit.jsonl",
+                reconciler=lambda b: {"ok": True, "action": "waiting", "merged": False, "deploy_skipped": True},
+                enqueue_fn=_flaky_enqueue,
+            )
+            with self.assertRaises(RuntimeError):
+                ctrl.register_assigned_pr_handoff(_make_binding("bind_retry"), event_id="ev_flaky")
+            retried = ctrl.ingest_pr_event(RoutinePREvent("ev_flaky", "pr_handoff", "sovereignworks/sov-control", 16, SHA1, "main"))
+            self.assertTrue(retried["dispatched"])
+            self.assertEqual(retried["workflow_id"], "rpr_wf_retry_ok")
+
+    def test_stale_check_event_cannot_roll_back_newer_head_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            queued: list[tuple[str, str, str]] = []
+            reconciled_shas: list[str] = []
+            ctrl = RoutinePREventController(
+                state_dir=root / "state",
+                audit_path=root / "audit.jsonl",
+                reconciler=lambda b: (reconciled_shas.append(b["head_sha"]), {"ok": True, "action": "merged", "merged": True, "merge_sha": MERGE_SHA, "deploy_skipped": True})[1],
+                enqueue_fn=lambda bid, eid, sha: (queued.append((bid, eid, sha)), f"wf_{eid}")[1],
+            )
+            ctrl.register_assigned_pr_handoff(_make_binding("bind_mono"), event_id="ev_a")
+            ctrl.ingest_pr_event(RoutinePREvent("ev_b", "repair_pushed", "sovereignworks/sov-control", 16, SHA2, "main"))
+            # Delayed check_completed for older SHA1 must NOT revert binding back to SHA1
+            r_stale = ctrl.ingest_pr_event(RoutinePREvent("ev_stale_a", "check_completed", "sovereignworks/sov-control", 16, SHA1, "main"))
+            self.assertFalse(r_stale["dispatched"])
+            self.assertEqual(r_stale["reason"], "stale_head_sha")
+            self.assertEqual(ctrl.get_target_status("bind_mono")["head_sha"], SHA2)
+            res_b = ctrl.process_queued_event("bind_mono", "ev_b", SHA2)
+            self.assertEqual(res_b["action"], "merged")
+            self.assertEqual(reconciled_shas, [SHA2])
+
+    def test_draft_hold_invalidates_already_queued_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            calls: list[str] = []
+            ctrl = RoutinePREventController(
+                state_dir=root / "state",
+                audit_path=root / "audit.jsonl",
+                reconciler=lambda b: (calls.append(b["head_sha"]), {"ok": True, "action": "merged", "merged": True, "deploy_skipped": True})[1],
+                enqueue_fn=lambda bid, eid, sha: f"wf_{eid}",
+            )
+            ctrl.register_assigned_pr_handoff(_make_binding("bind_holdq"), event_id="ev_h1")
+            r_draft = ctrl.ingest_pr_event(RoutinePREvent("ev_d1", "pr_updated", "sovereignworks/sov-control", 16, SHA1, "main", draft=True))
+            self.assertEqual(r_draft["reason"], "pr_is_draft")
+            res = ctrl.process_queued_event("bind_holdq", "ev_h1", SHA1)
+            self.assertEqual(res["action"], "held")
+            self.assertEqual(res["reason"], "pr_is_draft")
+            self.assertEqual(calls, [])
+
+    def test_post_reconcile_recheck_discards_stale_result_after_revocation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            routed: list[dict[str, Any]] = []
+            ctrl_box: dict[str, RoutinePREventController] = {}
+
+            def _revoking_reconciler(b: dict[str, Any]) -> dict[str, Any]:
+                ctrl_box["c"].revoke_binding(b["binding_id"], reason="revoked_mid_reconcile")
+                return {"ok": False, "action": "changes_requested_routed", "reason": "changes_requested", "merged": False, "deploy_skipped": True}
+
+            ctrl = RoutinePREventController(
+                state_dir=root / "state",
+                audit_path=root / "audit.jsonl",
+                reconciler=_revoking_reconciler,
+                repair_router=routed.append,
+                enqueue_fn=lambda bid, eid, sha: f"wf_{eid}",
+            )
+            ctrl_box["c"] = ctrl
+            ctrl.register_assigned_pr_handoff(_make_binding("bind_race"), event_id="ev_r1")
+            res = ctrl.process_queued_event("bind_race", "ev_r1", SHA1)
+            self.assertEqual(res["action"], "superseded")
+            self.assertEqual(res["reason"], "scope_revoked")
+            self.assertEqual(routed, [])
+            self.assertIsNone(ctrl.get_target_status("bind_race")["last_reconcile"])
+
 
 class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
     def test_event_dispatches_over_existing_control_jobs_dbos_queue(self) -> None:
@@ -184,29 +274,47 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
                 app_version="test-rpr-v1",
             )
             try:
-                ctrl = RoutinePREventController(
-                    state_dir=root / "ctrl",
-                    audit_path=control.audit_path,
-                    reconciler=lambda b: {"ok": True, "action": "merged", "reason": "routine_pr_merged", "head_sha": b["head_sha"], "merged": True, "merge_sha": MERGE_SHA, "deploy_skipped": True},
+                # Production DBOSControlBackend automatically attaches RoutinePREventController without manual test wiring
+                backend.routine_pr_controller.reconciler = lambda b: {
+                    "ok": True, "action": "merged", "reason": "routine_pr_merged",
+                    "head_sha": b["head_sha"], "merged": True, "merge_sha": MERGE_SHA, "deploy_skipped": True,
+                }
+                jobs = JobManager(state_dir=root / "ctrl", control=control, agent_token_file="", agile_token_file="", workflow_backend=backend)
+                st_code, resp = handle_mcp_payload(
+                    control, jobs,
+                    {
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {
+                            "name": "dispatch_routine_pr",
+                            "arguments": {
+                                "op": "handoff", "binding_id": "bind_dbos_1",
+                                "design_approval_ref": "design-approved-20261215-sgh2",
+                                "repo": "sovereignworks/sov-control", "pr_number": 16,
+                                "base_ref": "main", "head_sha": SHA1,
+                                "required_ci_checks": ["test"], "author_family": "google",
+                                "engineering_owner": "neon", "event_id": "ev_dbos_handoff",
+                            },
+                        },
+                    },
+                    scope="cockpit", principal="neon",
                 )
-                attach_routine_pr_controller(backend, ctrl)
-                dispatched = ctrl.register_assigned_pr_handoff(_make_binding("bind_dbos_1"), event_id="ev_dbos_handoff")
-                self.assertTrue(dispatched["dispatched"])
-                self.assertTrue(dispatched["queued"])
-                wf_id = str(dispatched["workflow_id"])
+                self.assertEqual(st_code, 200, resp)
+                dispatched = backend.routine_pr_controller.get_target_status("bind_dbos_1")
+                self.assertEqual(dispatched["head_sha"], SHA1)
                 deadline = time.monotonic() + 20.0
-                job: dict[str, Any] | None = None
+                status: dict[str, Any] = dispatched
                 while time.monotonic() < deadline:
-                    job = backend.get_job(wf_id)
-                    if job and job["status"] in ("succeeded", "failed"):
+                    _, st_resp = handle_mcp_payload(
+                        control, jobs,
+                        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "dispatch_routine_pr", "arguments": {"op": "status", "binding_id": "bind_dbos_1"}}},
+                        scope="cockpit", principal="neon",
+                    )
+                    import json as _json
+                    status = _json.loads(st_resp["result"]["content"][0]["text"])
+                    if status["merged"]:
                         break
                     time.sleep(0.2)
-                self.assertIsNotNone(job)
-                assert job is not None
-                self.assertEqual(job["status"], "succeeded", job)
-                self.assertEqual(job["kind"], "routine_pr")
-                status = ctrl.get_target_status("bind_dbos_1")
-                self.assertTrue(status["merged"])
+                self.assertTrue(status["merged"], status)
                 self.assertEqual(status["merge_sha"], MERGE_SHA)
                 self.assertTrue(status["deploy_skipped"])
             finally:

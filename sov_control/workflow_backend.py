@@ -32,7 +32,10 @@ from .models import (
     require_positive_int,
     validate_identifier,
 )
-from .routine_pr_events import register_routine_pr_workflow
+from .routine_pr_events import (
+    attach_routine_pr_controller,
+    register_routine_pr_workflow,
+)
 from .state_machine import ControlPlane
 
 StageRunner = Callable[[str, dict[str, Any]], dict[str, Any]]
@@ -406,6 +409,7 @@ class DBOSControlBackend:
         _ACTIVE_BACKEND = self
         try:
             self._workflows = _ensure_workflows_registered(self._dbos)
+            attach_routine_pr_controller(self)
             self._runtime = launch_control_runtime(
                 dbos_mod, wf_rt, worker_mode=self.worker_mode, dsn=dsn, dsn_file=dsn_file,
                 schema=schema, app_version=self.app_version, executor_id=resolved_executor,
