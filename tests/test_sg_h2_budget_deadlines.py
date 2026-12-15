@@ -234,11 +234,14 @@ class TestBoundedBudgetAndDeadlines(unittest.TestCase):
             ):
                 run_bounded_coding_job(spec, model_caller=_caller)
 
-            # Recovery must finalize the completed finish without invoking model again or hitting max_turns
-            recovered = run_bounded_coding_job(
-                spec,
-                model_caller=lambda p, k, t: (_ for _ in ()).throw(AssertionError("unexpected_model_call")),
-            )
+            # Recovery must finalize the completed finish without invoking model again or hitting max_turns,
+            # even if recovery runs after the original wall deadline has elapsed.
+            clock = {"now": 9_999_999_999}
+            with mock.patch.object(bounded_worker, "_epoch_s", side_effect=lambda: clock["now"]):
+                recovered = run_bounded_coding_job(
+                    spec,
+                    model_caller=lambda p, k, t: (_ for _ in ()).throw(AssertionError("unexpected_model_call")),
+                )
             self.assertEqual(recovered["status"], "succeeded")
             self.assertEqual(recovered["state"], "succeeded")
             self.assertEqual(recovered["summary"], "done before crash")

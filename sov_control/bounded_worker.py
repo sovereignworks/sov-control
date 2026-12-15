@@ -235,7 +235,7 @@ def _execute_turn_tool(
         tool_res = tools.execute_read_only(tool_name, tool_args, timeout_s=timeout_s)
     state["safe_checkpoint"] = {"turn": turn_num, "files_sha256": snapshot_repo_hashes(repo_dir)}
     redacted_args = {k: (f"<{len(v)} chars>" if k == "content" and isinstance(v, str) else v) for k, v in tool_args.items()}
-    state["history"].append({"turn": turn_num, "generation": int(state["generation"]), "tool": tool_name, "args": redacted_args, "result": tool_res})
+    state["history"].append({"turn": turn_num, "generation": int(state["generation"]), "tool": tool_name, "args": redacted_args, "result": tool_res, "completed_at": _epoch_s()})
     _persist_state(spec, state, progress=True)
     return tool_res
 
@@ -297,11 +297,14 @@ def _step_turn(
 
 
 def _recover_completed_finish(spec: BoundedJobSpec, state: dict[str, Any], repo_dir: Path) -> dict[str, Any] | None:
-    if not state.get("history") or _epoch_s() >= int(state["budget"]["deadline_at"]):
+    if not state.get("history"):
         return None
     last = state["history"][-1]
     lres = last.get("result") if isinstance(last, dict) else None
     if not (isinstance(last, dict) and last.get("tool") == "finish" and isinstance(lres, dict) and lres.get("finished")):
+        return None
+    completed_at = last.get("completed_at")
+    if not isinstance(completed_at, int) or completed_at >= int(state["budget"]["deadline_at"]):
         return None
     tr = lres.get("test_result") if isinstance(lres.get("test_result"), dict) else None
     return _finalize(spec, state, status="succeeded", final_state="succeeded", summary=str(lres.get("summary") or ""), test_result=tr, repo_dir=repo_dir)
