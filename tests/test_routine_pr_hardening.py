@@ -9,6 +9,7 @@ from typing import Any
 from sov_control.models import RailViolation
 from sov_control.routine_pr_events import (
     RoutinePRBinding,
+    RoutinePREvent,
     RoutinePREventController,
     default_agile_repair_router,
 )
@@ -174,6 +175,10 @@ class TestRoutinePRHardening(unittest.TestCase):
                 res = ctrl.dispatch_rpc(ev_args)
                 self.assertFalse(res["dispatched"], ev_args)
                 self.assertEqual(res["reason"], "pr_is_draft", ev_args)
+            # Direct RoutinePREvent("pr_updated") with omitted draft/hold_labels MUST also preserve hold (fail closed)
+            r_direct_partial = ctrl.ingest_pr_event(RoutinePREvent("ev_hk_dir_part", "pr_updated", "sovereignworks/sov-control", 21, SHA1, "main"))
+            self.assertFalse(r_direct_partial["dispatched"])
+            self.assertEqual(r_direct_partial["reason"], "pr_is_draft")
             self.assertEqual(ctrl.get_target_status("bind_hold_keep")["hold_reason"], "pr_is_draft")
             # Already-queued initial handoff STILL stays held
             queued_res = ctrl.process_queued_event("bind_hold_keep", "ev_hk0", SHA1)

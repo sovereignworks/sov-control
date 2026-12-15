@@ -55,8 +55,8 @@ class RoutinePREvent:
     pr_number: int
     head_sha: str
     base_ref: str
-    draft: bool = False
-    hold_labels: tuple[str, ...] = ()
+    draft: bool | None = None
+    hold_labels: tuple[str, ...] | None = None
     pr_state_authoritative: bool | None = None
 
 
@@ -95,8 +95,8 @@ def _validate_event(ev: RoutinePREvent) -> dict[str, Any]:
     if kind not in ("pr_handoff", "check_completed", "repair_pushed", "approval_recorded", "pr_updated"):
         raise RailViolation("invalid_event_kind", f"Unsupported event_kind: {ev.event_kind!r}")
     repo, pr_num, sha, base = _validate_target_fields(ev.repo, ev.pr_number, ev.head_sha, ev.base_ref)
-    auth = (kind in ("pr_handoff", "pr_updated")) if ev.pr_state_authoritative is None else bool(ev.pr_state_authoritative)
-    return {"event_id": eid, "event_kind": kind, "repo": repo, "pr_number": pr_num, "head_sha": sha, "base_ref": base, "draft": bool(ev.draft), "hold_labels": sorted({str(lb).strip().lower() for lb in ev.hold_labels if str(lb).strip().lower() in HOLD_LABELS}), "pr_state_authoritative": auth}
+    auth = (kind in ("pr_handoff", "pr_updated") if ev.pr_state_authoritative is None else bool(ev.pr_state_authoritative)) and isinstance(ev.draft, bool) and isinstance(ev.hold_labels, (list, tuple))
+    return {"event_id": eid, "event_kind": kind, "repo": repo, "pr_number": pr_num, "head_sha": sha, "base_ref": base, "draft": bool(ev.draft), "hold_labels": sorted({str(lb).strip().lower() for lb in (ev.hold_labels or ()) if str(lb).strip().lower() in HOLD_LABELS}), "pr_state_authoritative": auth}
 
 
 def default_sov_qa_reconciler(
@@ -201,8 +201,9 @@ class RoutinePREventController:
 
     def get_target_status(self, binding_id: str) -> dict[str, Any]:
         """Authoritative readback of bound target, last reconciliation, and routed repairs."""
+        rec = self._read(self._paths(binding_id)[0], binding_id)
         return {
-            **{k: (rec := self._read(self._paths(binding_id)[0], binding_id))[k] for k in ("binding_id", "design_approval_ref", "repo", "pr_number", "base_ref", "head_sha", "author_family", "engineering_owner")},
+            **{k: rec[k] for k in ("binding_id", "design_approval_ref", "repo", "pr_number", "base_ref", "head_sha", "author_family", "engineering_owner")},
             "active": bool(rec["active"]), "revoked_reason": str(rec.get("revoked_reason") or ""), "hold_reason": str(rec.get("hold_reason") or ""),
             "required_ci_checks": list(rec["required_ci_checks"]), "merged": bool((last := rec.get("last_reconcile") or {}).get("merged")), "merge_sha": str(last.get("merge_sha") or ""),
             "deploy_skipped": True, "last_reconcile": last or None, "pending_repairs": dict(rec.get("pending_repairs") or {}), "routed_repairs": dict(rec.get("routed_repairs") or {}), "event_history": list(rec.get("event_history") or []),
@@ -210,7 +211,6 @@ class RoutinePREventController:
 
     def dispatch_rpc(self, args: dict[str, Any]) -> dict[str, Any]:
         """Production MCP entrypoint for handoff, event, revoke, and status readback."""
-        op, ek = str(args.get("op", "")).strip().lower(), str(args.get("event_kind", "")).strip().lower()
         ops: dict[str, Callable[[], dict[str, Any]]] = {
             "handoff": lambda: self.register_assigned_pr_handoff(
                 RoutinePRBinding(
@@ -223,16 +223,15 @@ class RoutinePREventController:
                 event_id=(str(args["event_id"]) if args.get("event_id") else None),
             ),
             "event": lambda: self.ingest_pr_event(RoutinePREvent(
-                event_id=str(args.get("event_id", "")), event_kind=ek, repo=str(args.get("repo", "")),
+                event_id=str(args.get("event_id", "")), event_kind=str(args.get("event_kind", "")), repo=str(args.get("repo", "")),
                 pr_number=int(args.get("pr_number", 0)), head_sha=str(args.get("head_sha", "")), base_ref=str(args.get("base_ref", "")),
-                draft=(args["draft"] if isinstance(args.get("draft"), bool) else False),
-                hold_labels=(tuple(str(x) for x in args["hold_labels"]) if isinstance(args.get("hold_labels"), (list, tuple)) else ()),
-                pr_state_authoritative=(ek in ("pr_handoff", "pr_updated") and isinstance(args.get("draft"), bool) and isinstance(args.get("hold_labels"), (list, tuple))),
+                draft=(args["draft"] if isinstance(args.get("draft"), bool) else None),
+                hold_labels=(tuple(str(x) for x in args["hold_labels"]) if isinstance(args.get("hold_labels"), (list, tuple)) else None),
             )),
             "revoke": lambda: self.revoke_binding(str(args.get("binding_id", "")), reason=str(args.get("reason", "scope_revoked"))),
             "status": lambda: self.get_target_status(str(args.get("binding_id", ""))),
         }
-        if (fn := ops.get(op)) is None:
+        if (fn := ops.get(op := str(args.get("op", "")).strip().lower())) is None:
             raise RailViolation("invalid_routine_pr_op", f"Unsupported routine PR op: {op!r}")
         return fn()
 
