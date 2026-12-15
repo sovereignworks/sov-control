@@ -225,6 +225,7 @@ class RoutinePREventController:
             rec = self._read(bpath, bid)
             if ev["event_id"] in rec.get("seen_event_ids", []):
                 return {"dispatched": False, "binding_id": bid, "reason": "duplicate_event", "event_id": ev["event_id"], "deploy_skipped": True}
+            prev = json.loads(json.dumps(rec))
             rec["seen_event_ids"] = [*list(rec.get("seen_event_ids") or []), ev["event_id"]][-200:]
             if (blk := self._event_block_reason(rec, ev)) is not None:
                 if blk[2]:
@@ -234,8 +235,12 @@ class RoutinePREventController:
             if (rev_changed := ev["head_sha"] != rec["head_sha"]):
                 rec["prior_head_shas"], rec["pending_repairs"] = [*list(rec.get("prior_head_shas") or []), rec["head_sha"]][-50:], {}
             rec["head_sha"], rec["hold_reason"] = ev["head_sha"], ""
-            wf_id = self.enqueue_fn(bid, ev["event_id"], ev["head_sha"]) if self.enqueue_fn is not None else ""
             self._record_event(bpath, rec, ev, "dispatched", "revision_changed" if rev_changed else ev["event_kind"])
+            try:
+                wf_id = self.enqueue_fn(bid, ev["event_id"], ev["head_sha"]) if self.enqueue_fn is not None else ""
+            except Exception:
+                atomic_write_json(bpath, prev)
+                raise
         if wf_id:
             return {"dispatched": True, "queued": True, "binding_id": bid, "workflow_id": wf_id, "head_sha": ev["head_sha"], "revision_changed": rev_changed, "deploy_skipped": True}
         return {"dispatched": True, "queued": False, "binding_id": bid, "head_sha": ev["head_sha"], "revision_changed": rev_changed, "reconcile": self.process_queued_event(bid, ev["event_id"], ev["head_sha"]), "deploy_skipped": True}
