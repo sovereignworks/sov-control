@@ -142,10 +142,11 @@ class RoutinePREventController:
             raise RailViolation("routine_pr_binding_not_found", f"Unknown binding: {binding_id}")
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def _record_event(self, path: Path, rec: dict[str, Any], ev: dict[str, Any], status: str, reason: str) -> None:
+    def _record_event(self, path: Path, rec: dict[str, Any], ev: dict[str, Any], status: str, reason: str, *, audit: bool = True) -> None:
         rec.update({"event_history": [*list(rec.get("event_history") or []), {"ts": (ts := now_utc()), "event_id": ev["event_id"], "kind": ev["event_kind"], "head_sha": ev["head_sha"], "status": status, "reason": reason}][-50:], "updated_at": ts})
         atomic_write_json(path, rec)
-        append_audit_jsonl(self.audit_path, {"event": "routine_pr_event", "binding_id": rec["binding_id"], "event_id": ev["event_id"], "status": status, "reason": reason})
+        if audit:
+            append_audit_jsonl(self.audit_path, {"event": "routine_pr_event", "binding_id": rec["binding_id"], "event_id": ev["event_id"], "status": status, "reason": reason})
 
     def register_assigned_pr_handoff(self, binding: RoutinePRBinding, *, event_id: str | None = None) -> dict[str, Any]:
         """Bind one authorized PR at normal handoff and dispatch initial reconciliation."""
@@ -235,12 +236,13 @@ class RoutinePREventController:
             if (rev_changed := ev["head_sha"] != rec["head_sha"]):
                 rec["prior_head_shas"], rec["pending_repairs"] = [*list(rec.get("prior_head_shas") or []), rec["head_sha"]][-50:], {}
             rec["head_sha"], rec["hold_reason"] = ev["head_sha"], ""
-            self._record_event(bpath, rec, ev, "dispatched", "revision_changed" if rev_changed else ev["event_kind"])
             try:
+                self._record_event(bpath, rec, ev, "dispatched", (reason := "revision_changed" if rev_changed else ev["event_kind"]), audit=False)
                 wf_id = self.enqueue_fn(bid, ev["event_id"], ev["head_sha"]) if self.enqueue_fn is not None else ""
             except Exception:
                 atomic_write_json(bpath, prev)
                 raise
+            append_audit_jsonl(self.audit_path, {"event": "routine_pr_event", "binding_id": bid, "event_id": ev["event_id"], "status": "dispatched", "reason": reason})
         if wf_id:
             return {"dispatched": True, "queued": True, "binding_id": bid, "workflow_id": wf_id, "head_sha": ev["head_sha"], "revision_changed": rev_changed, "deploy_skipped": True}
         return {"dispatched": True, "queued": False, "binding_id": bid, "head_sha": ev["head_sha"], "revision_changed": rev_changed, "reconcile": self.process_queued_event(bid, ev["event_id"], ev["head_sha"]), "deploy_skipped": True}
