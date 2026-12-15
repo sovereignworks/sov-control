@@ -138,7 +138,13 @@ def emit_telemetry(
     return rec
 
 
-def _agent_json_request(url: str, token: str, payload: dict[str, Any] | None = None, *, timeout: int = 15) -> dict[str, Any]:
+def _agent_json_request(
+    url: str,
+    token: str,
+    payload: dict[str, Any] | None = None,
+    *,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
     headers = {"Authorization": f"Bearer {token}"}
     data = None
     method = "GET"
@@ -147,8 +153,15 @@ def _agent_json_request(url: str, token: str, payload: dict[str, Any] | None = N
         data = json.dumps(payload).encode("utf-8")
         method = "POST"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.urlopen(req, timeout=max(0.5, float(timeout))) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _remaining_timeout(deadline: float, cap: float, err_msg: str) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError(err_msg)
+    return min(cap, left)
 
 
 def call_local_qwen_agent(
@@ -159,26 +172,31 @@ def call_local_qwen_agent(
     agent_url: str = DEFAULT_AGENT_URL,
     agent_token_file: str = "/etc/sovworks/agent_token_neon",
 ) -> dict[str, Any]:
-    """Invoke local-only Qwen via sov-agent and verify strict local attestation."""
+    """Invoke local-only Qwen via sov-agent capped strictly to timeout_s."""
+    if int(timeout_s) <= 0:
+        raise TimeoutError("budget_deadline_exceeded")
+    deadline = time.monotonic() + float(timeout_s)
     token = Path(agent_token_file).read_text(encoding="utf-8").strip()
     base = agent_url.rstrip("/")
+    wait_s = max(1, min(55, int(timeout_s)))
     payload = {
         "schema_version": 1,
         "idempotency_key": idem_key,
         "select": {"client": LOCAL_CLIENT, "model": LOCAL_MODEL},
-        "wait_s": 55,
-        "timeout_s": timeout_s,
+        "wait_s": wait_s,
+        "timeout_s": int(timeout_s),
         "prompt": prompt,
     }
-    run = _agent_json_request(f"{base}/v1/calls", token, payload, timeout=70)
+    post_t = _remaining_timeout(deadline, float(wait_s) + 15.0, "sov_agent_post_timeout")
+    run = _agent_json_request(f"{base}/v1/calls", token, payload, timeout=post_t)
     call_id = str(run["id"])
-    deadline = time.time() + timeout_s + 20
     while run.get("state") in ("queued", "running"):
-        if time.time() > deadline:
-            raise TimeoutError(f"sov_agent_call_timeout:{call_id}")
-        time.sleep(1.0)
-        run = _agent_json_request(f"{base}/v1/calls/{call_id}", token, timeout=15)
-    att = _agent_json_request(f"{base}/v1/calls/{call_id}/attestation", token, timeout=15)
+        sleep_s = _remaining_timeout(deadline, 1.0, f"sov_agent_call_timeout:{call_id}")
+        time.sleep(sleep_s)
+        poll_t = _remaining_timeout(deadline, 15.0, f"sov_agent_call_timeout:{call_id}")
+        run = _agent_json_request(f"{base}/v1/calls/{call_id}", token, timeout=poll_t)
+    att_t = _remaining_timeout(deadline, 15.0, f"sov_agent_attestation_timeout:{call_id}")
+    att = _agent_json_request(f"{base}/v1/calls/{call_id}/attestation", token, timeout=att_t)
     if att.get("lane_key") != EXPECTED_LANE_KEY or att.get("family") != "local":
         raise RuntimeError(f"non_local_route_detected:{att.get('lane_key')}:{att.get('family')}")
     if run.get("state") != "done":
@@ -235,7 +253,7 @@ class ScopedBoundedTools:
             if not p.is_file() or sha256_bytes(p.read_bytes()) != expected:
                 raise RuntimeError(f"protected_file_tampered:{rel}")
 
-    def run_unittest(self, argv: list[str] | None = None) -> dict[str, Any]:
+    def run_unittest(self, argv: list[str] | None = None, *, timeout_s: float = 20.0) -> dict[str, Any]:
         cmd = argv or ["python3", "-B", "-m", "unittest", "discover", "-s", "tests", "-v"]
         if not isinstance(cmd, list) or not cmd or not all(isinstance(x, str) for x in cmd):
             return {"ok": False, "error": "invalid_argv"}
@@ -246,7 +264,11 @@ class ScopedBoundedTools:
             return {"ok": False, "error": "only_python_unittest_allowed"}
         run_argv = [sys.executable, "-B", *stripped]
         env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C.UTF-8"}
-        proc = subprocess.run(run_argv, cwd=str(self.repo_dir), env=env, capture_output=True, text=True, timeout=20, check=False)
+        capped = max(0.5, min(20.0, float(timeout_s)))
+        try:
+            proc = subprocess.run(run_argv, cwd=str(self.repo_dir), env=env, capture_output=True, text=True, timeout=capped, check=False)
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "returncode": -1, "tests_ran": 0, "error": "unittest_timeout"}
         m = re.search(r"Ran (\d+) tests?", proc.stderr + "\n" + proc.stdout)
         return {
             "ok": proc.returncode == 0,
@@ -256,7 +278,7 @@ class ScopedBoundedTools:
             "stderr": proc.stderr[-3000:],
         }
 
-    def execute_read_only(self, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    def execute_read_only(self, name: str, args: dict[str, Any], *, timeout_s: float = 20.0) -> dict[str, Any]:
         if name == "list_files":
             return {"ok": True, "files": sorted(snapshot_repo_hashes(self.repo_dir).keys())}
         if name == "read_file":
@@ -266,9 +288,9 @@ class ScopedBoundedTools:
             return {"ok": True, "path": rel, "content": target.read_text(encoding="utf-8")}
         if name == "run_tests":
             raw_argv = args.get("argv")
-            return self.run_unittest(raw_argv if isinstance(raw_argv, list) else None)
+            return self.run_unittest(raw_argv if isinstance(raw_argv, list) else None, timeout_s=timeout_s)
         if name == "finish":
-            return self._verify_finish(str(args.get("summary") or ""))
+            return self._verify_finish(str(args.get("summary") or ""), timeout_s=timeout_s)
         return {"ok": False, "error": f"unknown_tool:{name}"}
 
     def execute_write(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -286,12 +308,12 @@ class ScopedBoundedTools:
         os.replace(tmp, target)
         return {"ok": True, "path": rel, "bytes": len(content.encode("utf-8")), "sha256": sha256_bytes(content.encode("utf-8"))}
 
-    def _verify_finish(self, summary: str) -> dict[str, Any]:
+    def _verify_finish(self, summary: str, *, timeout_s: float = 20.0) -> dict[str, Any]:
         self.assert_protected_intact()
         target = self.repo_dir / self.target_test_file
         if not target.is_file():
             return {"ok": False, "finished": False, "error": f"missing_target_test_file:{self.target_test_file}"}
-        res = self.run_unittest()
+        res = self.run_unittest(timeout_s=timeout_s)
         if not res["ok"]:
             return {"ok": False, "finished": False, "error": "tests_failing", "test_result": res}
         if int(res.get("tests_ran", 0)) < 6:

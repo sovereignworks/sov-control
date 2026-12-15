@@ -165,13 +165,24 @@ def _recovery_uncertainty_error(state: dict[str, Any], repo_dir: Path) -> str | 
     return None
 
 
-def _budget_error(state: dict[str, Any], *, next_tools: int = 0) -> str | None:
+def _next_turn_budget_error(state: dict[str, Any]) -> str | None:
+    """Validate wall deadline, turn limit, and tool capacity before admitting a new turn."""
     budget, usage = state["budget"], state["usage"]
     if _epoch_s() >= int(budget["deadline_at"]):
         return "budget_deadline_exceeded"
     if int(usage["turns_used"]) >= int(budget["max_turns"]):
         return "budget_max_turns_exceeded"
-    if int(usage["tools_used"]) + next_tools > int(budget["max_tools"]):
+    if int(usage["tools_used"]) >= int(budget["max_tools"]):
+        return "budget_max_tools_exceeded"
+    return None
+
+
+def _current_tool_budget_error(state: dict[str, Any]) -> str | None:
+    """Validate wall deadline and tool capacity for the already-admitted current turn."""
+    budget, usage = state["budget"], state["usage"]
+    if _epoch_s() >= int(budget["deadline_at"]):
+        return "budget_deadline_exceeded"
+    if int(usage["tools_used"]) + 1 > int(budget["max_tools"]):
         return "budget_max_tools_exceeded"
     return None
 
@@ -197,6 +208,7 @@ def _execute_turn_tool(
     turn_num: int,
     tool_name: str,
     tool_args: dict[str, Any],
+    timeout_s: float,
 ) -> dict[str, Any]:
     if tool_name == "write_file":
         state["effect_in_flight"] = {
@@ -210,7 +222,7 @@ def _execute_turn_tool(
         tool_res = tools.execute_write(tool_args)
         state["effect_in_flight"] = None
     else:
-        tool_res = tools.execute_read_only(tool_name, tool_args)
+        tool_res = tools.execute_read_only(tool_name, tool_args, timeout_s=timeout_s)
     state["safe_checkpoint"] = {"turn": turn_num, "files_sha256": snapshot_repo_hashes(repo_dir)}
     redacted_args = {k: (f"<{len(v)} chars>" if k == "content" and isinstance(v, str) else v) for k, v in tool_args.items()}
     state["history"].append({"turn": turn_num, "generation": int(state["generation"]), "tool": tool_name, "args": redacted_args, "result": tool_res})
@@ -242,12 +254,16 @@ def _step_turn(
     repo_dir: Path,
 ) -> dict[str, Any] | None:
     turn_num = int(state["usage"]["turns_used"]) + 1
-    remaining_s = max(10, min(180, int(state["budget"]["deadline_at"]) - _epoch_s()))
+    rem_wall = int(state["budget"]["deadline_at"]) - _epoch_s()
+    if rem_wall <= 0:
+        return _finalize(spec, state, status="failed", final_state="failed", error="budget_deadline_exceeded", repo_dir=repo_dir)
     _persist_state(spec, state, progress=False)
-    call_res = caller(_build_turn_prompt(spec, state), f"{spec.job_id}:turn:{turn_num}", remaining_s)
+    call_res = caller(_build_turn_prompt(spec, state), f"{spec.job_id}:turn:{turn_num}", min(180, rem_wall))
     if str(call_res.get("family") or "") != "local":
         return _finalize(spec, state, status="failed", final_state="failed", error=f"non_local_model_rejected:{call_res.get('family')}", repo_dir=repo_dir)
     _record_call_usage(state, turn_num, call_res)
+    if (tool_err := _current_tool_budget_error(state)) is not None:
+        return _finalize(spec, state, status="failed", final_state="failed", error=tool_err, repo_dir=repo_dir)
     try:
         action = extract_json_action(str(call_res.get("answer") or ""))
     except Exception as exc:  # noqa: BLE001
@@ -255,13 +271,14 @@ def _step_turn(
         state["safe_checkpoint"] = {"turn": turn_num, "files_sha256": snapshot_repo_hashes(repo_dir)}
         _persist_state(spec, state, progress=True)
         return None
-    if _budget_error(state, next_tools=1) is not None:
-        return _finalize(spec, state, status="failed", final_state="failed", error="budget_max_tools_exceeded", repo_dir=repo_dir)
     state["usage"]["tools_used"] = int(state["usage"]["tools_used"]) + 1
     tool_name = str(action.get("tool") or "").strip()
     raw_args = action.get("args")
     tool_args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
-    tool_res = _execute_turn_tool(spec, state, tools, repo_dir, turn_num, tool_name, tool_args)
+    tool_timeout = max(1, min(20, int(state["budget"]["deadline_at"]) - _epoch_s()))
+    tool_res = _execute_turn_tool(spec, state, tools, repo_dir, turn_num, tool_name, tool_args, tool_timeout)
+    if _epoch_s() >= int(state["budget"]["deadline_at"]):
+        return _finalize(spec, state, status="failed", final_state="failed", error="budget_deadline_exceeded", repo_dir=repo_dir)
     if tool_name == "finish" and tool_res.get("finished"):
         tr = tool_res.get("test_result") if isinstance(tool_res.get("test_result"), dict) else None
         return _finalize(spec, state, status="succeeded", final_state="succeeded", summary=str(tool_res.get("summary") or ""), test_result=tr, repo_dir=repo_dir)
@@ -287,7 +304,7 @@ def run_bounded_coding_job(spec: BoundedJobSpec, *, model_caller: ModelCaller | 
         lambda prompt, idem, timeout_s: call_local_qwen_agent(prompt, idem, timeout_s, agent_url=spec.agent_url, agent_token_file=spec.agent_token_file)
     )
     while True:
-        if (b_err := _budget_error(state)) is not None:
+        if (b_err := _next_turn_budget_error(state)) is not None:
             return _finalize(spec, state, status="failed", final_state="failed", error=b_err, repo_dir=repo_dir)
         terminal = _step_turn(spec, state, tools, caller, repo_dir)
         if terminal is not None:
