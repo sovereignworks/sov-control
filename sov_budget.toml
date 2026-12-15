@@ -27,6 +27,7 @@ capabilities = [
   { id = "sov-app-pack-bridge", note = "SOV App v1.2 stdio MCP adapter and packs/sovworks-ops Expert Pack" },
   { id = "bounded-local-worker", note = "Detached DBOS bounded local coding worker with checkpoint recovery and payload-verified dedup" },
   { id = "health-telemetry-adapter", note = "Versioned SG-H2 to HQ G3.1 fixed-wall vs trusted-lease health telemetry adapter" },
+  { id = "routine-pr-event-dispatch", note = "Event-driven routine PR handoff and check/repair dispatch over control_jobs queue" },
 ]
 
 [file_statement_overrides]
