@@ -1,6 +1,7 @@
 """Offline event-replay & real DBOS queue tests for routine PR event dispatch (no deploy, no bulk scan)."""
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import tempfile
@@ -417,8 +418,9 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
 
                 def _dbos_repair_router(payload: dict[str, Any]) -> None:
                     self.assertEqual(payload["idempotency_key"], f"{payload['binding_id']}:{payload['head_sha']}:{payload['reason']}")
+                    key_hash = hashlib.sha256(str(payload["idempotency_key"]).encode()).hexdigest()[:16]
                     spec = BoundedJobSpec(
-                        job_id=f"rep_{payload['binding_id']}_{payload['head_sha'][:8]}",
+                        job_id=f"rep_{key_hash}",
                         program="RPR",
                         repo_path=str(repo_dir),
                         task_spec="Verify regression tests",
@@ -472,10 +474,19 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
                 assert job_res is not None
                 self.assertEqual(job_res["status"], "succeeded", job_res)
                 self.assertIn(rkey, st["routed_repairs"])
-                # Crash-replay idempotency: re-invoking router with same key deduplicates cleanly on DBOS
+                # Crash-replay idempotency: same key deduplicates; distinct repair reason enqueues a separate job
                 _dbos_repair_router({"binding_id": "bind_dbos_rep", "head_sha": SHA1, "reason": "changes_requested", "idempotency_key": f"bind_dbos_rep:{rkey}"})
                 self.assertTrue(enqueued[1]["deduplicated"])
                 self.assertEqual(enqueued[1]["job_id"], enqueued[0]["job_id"])
+                _dbos_repair_router({"binding_id": "bind_dbos_rep", "head_sha": SHA1, "reason": "ci_failed", "idempotency_key": f"bind_dbos_rep:{SHA1}:ci_failed"})
+                self.assertFalse(enqueued[2]["deduplicated"])
+                self.assertNotEqual(enqueued[2]["job_id"], enqueued[0]["job_id"])
+                while time.monotonic() < deadline:
+                    j2 = backend.get_job(str(enqueued[2]["job_id"]))
+                    if j2 and j2["status"] in ("succeeded", "failed"):
+                        self.assertEqual(j2["status"], "succeeded", j2)
+                        break
+                    time.sleep(0.2)
             finally:
                 backend.shutdown()
 
