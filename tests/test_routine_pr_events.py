@@ -252,25 +252,34 @@ class TestRoutinePREventReplay(unittest.TestCase):
             routed: list[dict[str, Any]] = []
             def rec_fn(_b: dict[str, Any]) -> dict[str, Any]:
                 return {"ok": False, "action": "changes_requested_routed", "reason": "changes_requested", "merged": False, "deploy_skipped": True}
-            # Unconfigured router (None) must NOT mark repairs routed
+            # Unconfigured router (None) -> visible hold + pending_repair + audit, never marked routed; recovers once router attached
             ctrl_none = RoutinePREventController(state_dir=root / "s_none", audit_path=root / "a0.jsonl", reconciler=rec_fn, enqueue_fn=lambda b, e, s: f"wf_{e}")
             ctrl_none.register_assigned_pr_handoff(_make_binding("bind_none"), event_id="ev_n1")
             p_none = ctrl_none.process_queued_event("bind_none", "ev_n1", SHA1, invoke_router=False)["_pending_repair"]
             self.assertFalse(ctrl_none.dispatch_pending_repair(p_none))
-            self.assertEqual(ctrl_none.get_target_status("bind_none")["routed_repairs"], {})
+            st_none = ctrl_none.get_target_status("bind_none")
+            self.assertEqual(st_none["routed_repairs"], {})
+            self.assertEqual(st_none["hold_reason"], f"repair_router_unconfigured:{SHA1}:changes_requested")
+            self.assertEqual(st_none["pending_repair"]["idempotency_key"], f"bind_none:{SHA1}:changes_requested")
+            self.assertIn("routine_pr_repair_unrouted", (root / "a0.jsonl").read_text(encoding="utf-8"))
+            recovered: list[dict[str, Any]] = []
+            ctrl_none.repair_router = recovered.append
+            self.assertTrue(ctrl_none.dispatch_pending_repair(p_none))
+            self.assertEqual(len(recovered), 1)
+            self.assertTrue(recovered[0]["reconcile_retry"])
+            self.assertEqual(ctrl_none.get_target_status("bind_none")["hold_reason"], "")
+            self.assertIsNone(ctrl_none.get_target_status("bind_none")["pending_repair"])
 
             ctrl = RoutinePREventController(state_dir=root / "state", audit_path=root / "audit.jsonl", reconciler=rec_fn, repair_router=routed.append, enqueue_fn=lambda b, e, s: f"wf_{e}")
-            # Revoked before dispatch -> skipped
+            # Revoked, held (draft), and head-changed bindings skip dispatch fail-closed
             ctrl.register_assigned_pr_handoff(_make_binding("bind_rev_pre"), event_id="ev_rp1")
             p_rev = ctrl.process_queued_event("bind_rev_pre", "ev_rp1", SHA1, invoke_router=False)["_pending_repair"]
             ctrl.revoke_binding("bind_rev_pre", reason="revoked_before_dispatch")
             self.assertFalse(ctrl.dispatch_pending_repair(p_rev))
-            # Held (draft) before dispatch -> skipped
             ctrl.register_assigned_pr_handoff(_make_binding("bind_hold_pre"), event_id="ev_hp1")
             p_hold = ctrl.process_queued_event("bind_hold_pre", "ev_hp1", SHA1, invoke_router=False)["_pending_repair"]
             ctrl.ingest_pr_event(RoutinePREvent("ev_hp_draft", "pr_updated", "sovereignworks/sov-control", 16, SHA1, "main", draft=True))
             self.assertFalse(ctrl.dispatch_pending_repair(p_hold))
-            # Head changed before dispatch -> skipped
             ctrl.register_assigned_pr_handoff(_make_binding("bind_head_pre"), event_id="ev_hd1")
             p_head = ctrl.process_queued_event("bind_head_pre", "ev_hd1", SHA1, invoke_router=False)["_pending_repair"]
             ctrl.ingest_pr_event(RoutinePREvent("ev_hd2", "repair_pushed", "sovereignworks/sov-control", 16, SHA2, "main"))
@@ -293,6 +302,32 @@ class TestRoutinePREventReplay(unittest.TestCase):
 
 
 class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
+    def _make_backend(self, root: Path, schema: str, app_version: str) -> tuple[ControlPlane, DBOSControlBackend, JobManager]:
+        for sub in ("oracles", "bundles", "ctrl"):
+            (root / sub).mkdir(exist_ok=True)
+        agile = _DummyAgile()
+        control = ControlPlane(
+            state_dir=root / "ctrl", agile=agile, agile_human=agile,  # type: ignore[arg-type]
+            contracts=ContractInspector(root / "oracles"), gallery=BundleGallery(root / "bundles", "http://127.0.0.1"),
+        )
+        backend = DBOSControlBackend(
+            dsn=f"sqlite:///{root / f'{schema}.sqlite'}", schema=schema, control=control,
+            stage_runner=lambda s, p: {"ok": True}, agent_token_file="", agile_token_file="", app_version=app_version,
+        )
+        jobs = JobManager(state_dir=root / "ctrl", control=control, agent_token_file="", agile_token_file="", workflow_backend=backend)
+        return control, backend, jobs
+
+    def _handoff_mcp(self, control: ControlPlane, jobs: JobManager, bid: str, pr: int, eid: str) -> tuple[int, dict[str, Any]]:
+        return handle_mcp_payload(
+            control, jobs,
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "dispatch_routine_pr", "arguments": {
+                "op": "handoff", "binding_id": bid, "design_approval_ref": "design-approved-20261215-sgh2",
+                "repo": "sovereignworks/sov-control", "pr_number": pr, "base_ref": "main", "head_sha": SHA1,
+                "required_ci_checks": ["test"], "author_family": "google", "engineering_owner": "neon", "event_id": eid,
+            }}},
+            scope="cockpit", principal="neon",
+        )
+
     def test_event_dispatches_over_existing_control_jobs_dbos_queue(self) -> None:
         try:
             importlib.import_module("dbos")
@@ -301,65 +336,22 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
             self.skipTest("dbos/sov_workflow unavailable")
 
         with tempfile.TemporaryDirectory() as td:
-            root = Path(td)
-            (root / "oracles").mkdir()
-            (root / "bundles").mkdir()
-            (root / "ctrl").mkdir()
-            agile = _DummyAgile()
-            control = ControlPlane(
-                state_dir=root / "ctrl",
-                agile=agile,  # type: ignore[arg-type]
-                agile_human=agile,  # type: ignore[arg-type]
-                contracts=ContractInspector(root / "oracles"),
-                gallery=BundleGallery(root / "bundles", "http://127.0.0.1"),
-            )
-            backend = DBOSControlBackend(
-                dsn=f"sqlite:///{root / 'control_rpr.sqlite'}",
-                schema="wf_rpr_test",
-                control=control,
-                stage_runner=lambda s, p: {"ok": True},
-                agent_token_file="",
-                agile_token_file="",
-                app_version="test-rpr-v1",
-            )
+            control, backend, jobs = self._make_backend(Path(td), "wf_rpr_test", "test-rpr-v1")
             try:
-                # Production DBOSControlBackend automatically attaches RoutinePREventController without manual test wiring
                 backend.routine_pr_controller.reconciler = lambda b: {
                     "ok": True, "action": "merged", "reason": "routine_pr_merged",
                     "head_sha": b["head_sha"], "merged": True, "merge_sha": MERGE_SHA, "deploy_skipped": True,
                 }
-                jobs = JobManager(state_dir=root / "ctrl", control=control, agent_token_file="", agile_token_file="", workflow_backend=backend)
-                st_code, resp = handle_mcp_payload(
-                    control, jobs,
-                    {
-                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": {
-                            "name": "dispatch_routine_pr",
-                            "arguments": {
-                                "op": "handoff", "binding_id": "bind_dbos_1",
-                                "design_approval_ref": "design-approved-20261215-sgh2",
-                                "repo": "sovereignworks/sov-control", "pr_number": 16,
-                                "base_ref": "main", "head_sha": SHA1,
-                                "required_ci_checks": ["test"], "author_family": "google",
-                                "engineering_owner": "neon", "event_id": "ev_dbos_handoff",
-                            },
-                        },
-                    },
-                    scope="cockpit", principal="neon",
-                )
+                st_code, resp = self._handoff_mcp(control, jobs, "bind_dbos_1", 16, "ev_dbos_handoff")
                 self.assertEqual(st_code, 200, resp)
-                dispatched = backend.routine_pr_controller.get_target_status("bind_dbos_1")
-                self.assertEqual(dispatched["head_sha"], SHA1)
-                deadline = time.monotonic() + 20.0
-                status: dict[str, Any] = dispatched
+                deadline, status = time.monotonic() + 20.0, backend.routine_pr_controller.get_target_status("bind_dbos_1")
                 while time.monotonic() < deadline:
                     _, st_resp = handle_mcp_payload(
                         control, jobs,
                         {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "dispatch_routine_pr", "arguments": {"op": "status", "binding_id": "bind_dbos_1"}}},
                         scope="cockpit", principal="neon",
                     )
-                    import json as _json
-                    status = _json.loads(st_resp["result"]["content"][0]["text"])
+                    status = json.loads(st_resp["result"]["content"][0]["text"])
                     if status["merged"]:
                         break
                     time.sleep(0.2)
@@ -369,7 +361,7 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
             finally:
                 backend.shutdown()
 
-    def test_workflow_level_repair_router_enqueues_real_bounded_coding_on_dbos_queue(self) -> None:
+    def test_workflow_level_repair_router_default_hold_interrupted_handoff_and_dbos_dedup(self) -> None:
         try:
             importlib.import_module("dbos")
             importlib.import_module("sov_workflow.runtime")
@@ -378,9 +370,6 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            (root / "oracles").mkdir()
-            (root / "bundles").mkdir()
-            (root / "ctrl").mkdir()
             repo_dir = root / "repo"
             (repo_dir / "tests").mkdir(parents=True)
             (repo_dir / "mod.py").write_text("def double(x: int) -> int:\n    return x * 2\n", encoding="utf-8")
@@ -389,104 +378,96 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
                 + "".join(f"    def test_{i}(self): self.assertEqual(double({i}), {i*2})\n" for i in range(6)),
                 encoding="utf-8",
             )
-            agile = _DummyAgile()
-            control = ControlPlane(
-                state_dir=root / "ctrl",
-                agile=agile,  # type: ignore[arg-type]
-                agile_human=agile,  # type: ignore[arg-type]
-                contracts=ContractInspector(root / "oracles"),
-                gallery=BundleGallery(root / "bundles", "http://127.0.0.1"),
-            )
-            backend = DBOSControlBackend(
-                dsn=f"sqlite:///{root / 'control_rpr_repair.sqlite'}",
-                schema="wf_rpr_repair_test",
-                control=control,
-                stage_runner=lambda s, p: {"ok": True},
-                agent_token_file="",
-                agile_token_file="",
-                app_version="test-rpr-repair-v1",
-            )
+            control, backend, jobs = self._make_backend(root, "wf_rpr_repair_test", "test-rpr-repair-v1")
             try:
-                backend.attach_bounded_coding_caller(
-                    lambda p, k, t: {
-                        "call_id": "c_rep", "lane_key": "local/aule-llama/qwen4-35b-a3b", "family": "local",
-                        "answer": json.dumps({"tool": "finish", "args": {"summary": "repaired"}}),
-                        "input_tokens": 10, "output_tokens": 10,
-                    },
-                )
-                enqueued: list[dict[str, Any]] = []
-
-                def _dbos_repair_router(payload: dict[str, Any]) -> None:
-                    self.assertEqual(payload["idempotency_key"], f"{payload['binding_id']}:{payload['head_sha']}:{payload['reason']}")
-                    key_hash = hashlib.sha256(str(payload["idempotency_key"]).encode()).hexdigest()[:16]
-                    spec = BoundedJobSpec(
-                        job_id=f"rep_{key_hash}",
-                        program="RPR",
-                        repo_path=str(repo_dir),
-                        task_spec="Verify regression tests",
-                        target_test_file="tests/test_mod.py",
-                        protected_files=("mod.py",),
-                        checkpoint_dir=str(root / "cp"),
-                        telemetry_path=str(root / "tel.jsonl"),
-                        max_turns=2, max_tools=2, max_seconds=60,
-                    )
-                    enqueued.append(backend.enqueue_bounded_coding(spec))
-
+                backend.attach_bounded_coding_caller(lambda p, k, t: {
+                    "call_id": "c_rep", "lane_key": "local/aule-llama/qwen4-35b-a3b", "family": "local",
+                    "answer": json.dumps({"tool": "finish", "args": {"summary": "repaired"}}), "input_tokens": 10, "output_tokens": 10,
+                })
                 backend.routine_pr_controller.reconciler = lambda b: {
                     "ok": False, "action": "changes_requested_routed", "reason": "changes_requested",
                     "head_sha": b["head_sha"], "merged": False, "deploy_skipped": True,
                 }
-                backend.routine_pr_controller.repair_router = _dbos_repair_router
-                jobs = JobManager(state_dir=root / "ctrl", control=control, agent_token_file="", agile_token_file="", workflow_backend=backend)
-                st_code, resp = handle_mcp_payload(
-                    control, jobs,
-                    {
-                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                        "params": {
-                            "name": "dispatch_routine_pr",
-                            "arguments": {
-                                "op": "handoff", "binding_id": "bind_dbos_rep",
-                                "design_approval_ref": "design-approved-dbos-repair",
-                                "repo": "sovereignworks/sov-control", "pr_number": 17,
-                                "base_ref": "main", "head_sha": SHA1,
-                                "required_ci_checks": ["test"], "author_family": "google",
-                                "engineering_owner": "neon", "event_id": "ev_dbos_rep_1",
-                            },
-                        },
-                    },
-                    scope="cockpit", principal="neon",
-                )
+                rkey, deadline = f"{SHA1}:changes_requested", time.monotonic() + 25.0
+
+                # 1. Actual default adapter path (repair_router=None): visible hold + pending_repair, never falsely routed
+                self.assertIsNone(backend.routine_pr_controller.repair_router)
+                st_code, resp = self._handoff_mcp(control, jobs, "bind_def", 18, "ev_def_1")
                 self.assertEqual(st_code, 200, resp)
-                deadline = time.monotonic() + 20.0
-                rkey = f"{SHA1}:changes_requested"
-                job_res: dict[str, Any] | None = None
-                st: dict[str, Any] = {}
+                st_def: dict[str, Any] = {}
                 while time.monotonic() < deadline:
-                    st = backend.routine_pr_controller.get_target_status("bind_dbos_rep")
-                    if enqueued:
-                        job_res = backend.get_job(str(enqueued[0]["job_id"]))
-                        if job_res and job_res["status"] in ("succeeded", "failed") and rkey in st["routed_repairs"]:
+                    st_def = backend.routine_pr_controller.get_target_status("bind_def")
+                    if st_def["hold_reason"]:
+                        break
+                    time.sleep(0.2)
+                self.assertEqual(st_def["hold_reason"], f"repair_router_unconfigured:{rkey}")
+                self.assertEqual(st_def["routed_repairs"], {})
+                self.assertEqual(st_def["pending_repair"]["idempotency_key"], f"bind_def:{rkey}")
+
+                # 2. Interrupted handoff: enqueue succeeds on DBOS, then crashes before routed_repairs persistence -> recovery reconciles deduplicated=True
+                enqueued: list[dict[str, Any]] = []
+                seen_retries: list[bool] = []
+                crash_once = {"armed": True}
+
+                def _dbos_repair_router(payload: dict[str, Any]) -> None:
+                    self.assertEqual(payload["idempotency_key"], f"{payload['binding_id']}:{payload['head_sha']}:{payload['reason']}")
+                    seen_retries.append(bool(payload.get("reconcile_retry")))
+                    key_hash = hashlib.sha256(str(payload["idempotency_key"]).encode()).hexdigest()[:16]
+                    spec = BoundedJobSpec(
+                        job_id=f"rep_{key_hash}", program="RPR", repo_path=str(repo_dir), task_spec="Verify regression tests",
+                        target_test_file="tests/test_mod.py", protected_files=("mod.py",),
+                        checkpoint_dir=str(root / "cp"), telemetry_path=str(root / "tel.jsonl"), max_turns=2, max_tools=2, max_seconds=60,
+                    )
+                    enqueued.append(backend.enqueue_bounded_coding(spec))
+                    if crash_once["armed"] and payload["binding_id"] == "bind_def":
+                        crash_once["armed"] = False
+                        raise RuntimeError("simulated_crash_after_enqueue")
+
+                backend.routine_pr_controller.repair_router = _dbos_repair_router
+                with self.assertRaises(RuntimeError):
+                    backend.routine_pr_controller.dispatch_pending_repair(st_def["pending_repair"])
+                st_after_crash = backend.routine_pr_controller.get_target_status("bind_def")
+                self.assertEqual(st_after_crash["routed_repairs"], {})
+                self.assertIsNotNone(st_after_crash["pending_repair"])
+                self.assertTrue(backend.routine_pr_controller.dispatch_pending_repair(st_def["pending_repair"]))
+                self.assertFalse(enqueued[0]["deduplicated"])
+                self.assertTrue(enqueued[1]["deduplicated"])
+                self.assertEqual(enqueued[1]["job_id"], enqueued[0]["job_id"])
+                self.assertTrue(seen_retries[-1])
+                self.assertFalse(backend.routine_pr_controller.dispatch_pending_repair(st_def["pending_repair"]))
+                st_recovered = backend.routine_pr_controller.get_target_status("bind_def")
+                self.assertIn(rkey, st_recovered["routed_repairs"])
+                self.assertIsNone(st_recovered["pending_repair"])
+                self.assertEqual(st_recovered["hold_reason"], "")
+
+                # 3. Normal workflow-level DBOS dispatch + distinct repair reason (ci_failed)
+                st_code2, resp2 = self._handoff_mcp(control, jobs, "bind_dbos_rep", 17, "ev_dbos_rep_1")
+                self.assertEqual(st_code2, 200, resp2)
+                job_res: dict[str, Any] | None = None
+                st_rep: dict[str, Any] = {}
+                while time.monotonic() < deadline:
+                    st_rep = backend.routine_pr_controller.get_target_status("bind_dbos_rep")
+                    if len(enqueued) >= 3:
+                        job_res = backend.get_job(str(enqueued[2]["job_id"]))
+                        if job_res and job_res["status"] in ("succeeded", "failed") and rkey in st_rep["routed_repairs"]:
                             break
                     time.sleep(0.2)
-                self.assertEqual(len(enqueued), 1)
-                self.assertFalse(enqueued[0]["deduplicated"])
                 self.assertIsNotNone(job_res)
                 assert job_res is not None
                 self.assertEqual(job_res["status"], "succeeded", job_res)
-                self.assertIn(rkey, st["routed_repairs"])
-                # Crash-replay idempotency: same key deduplicates; distinct repair reason enqueues a separate job
-                _dbos_repair_router({"binding_id": "bind_dbos_rep", "head_sha": SHA1, "reason": "changes_requested", "idempotency_key": f"bind_dbos_rep:{rkey}"})
-                self.assertTrue(enqueued[1]["deduplicated"])
-                self.assertEqual(enqueued[1]["job_id"], enqueued[0]["job_id"])
+                self.assertIn(rkey, st_rep["routed_repairs"])
                 _dbos_repair_router({"binding_id": "bind_dbos_rep", "head_sha": SHA1, "reason": "ci_failed", "idempotency_key": f"bind_dbos_rep:{SHA1}:ci_failed"})
-                self.assertFalse(enqueued[2]["deduplicated"])
-                self.assertNotEqual(enqueued[2]["job_id"], enqueued[0]["job_id"])
+                self.assertFalse(enqueued[3]["deduplicated"])
+                self.assertNotEqual(enqueued[3]["job_id"], enqueued[2]["job_id"])
+                j2: dict[str, Any] | None = None
                 while time.monotonic() < deadline:
-                    j2 = backend.get_job(str(enqueued[2]["job_id"]))
+                    j2 = backend.get_job(str(enqueued[3]["job_id"]))
                     if j2 and j2["status"] in ("succeeded", "failed"):
-                        self.assertEqual(j2["status"], "succeeded", j2)
                         break
                     time.sleep(0.2)
+                self.assertIsNotNone(j2)
+                assert j2 is not None
+                self.assertEqual(j2["status"], "succeeded", j2)
             finally:
                 backend.shutdown()
 

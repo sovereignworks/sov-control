@@ -82,7 +82,7 @@ def _validate_binding(b: RoutinePRBinding) -> dict[str, Any]:
         "repo": repo, "pr_number": pr_num, "base_ref": base, "head_sha": sha, "prior_head_shas": [],
         "required_ci_checks": list(checks), "author_family": fam,
         "engineering_owner": validate_identifier(b.engineering_owner, "engineering_owner"),
-        "use_merge_queue": bool(b.use_merge_queue), "active": True, "revoked_reason": "", "hold_reason": "",
+        "use_merge_queue": bool(b.use_merge_queue), "active": True, "revoked_reason": "", "hold_reason": "", "pending_repair": None,
         "seen_event_ids": [], "routed_repairs": {}, "last_reconcile": None, "event_history": [], "created_at": ts, "updated_at": ts,
     }
 
@@ -176,14 +176,14 @@ class RoutinePREventController:
             **{k: rec[k] for k in ("binding_id", "design_approval_ref", "repo", "pr_number", "base_ref", "head_sha", "author_family", "engineering_owner")},
             "active": bool(rec["active"]), "revoked_reason": str(rec.get("revoked_reason") or ""), "hold_reason": str(rec.get("hold_reason") or ""),
             "required_ci_checks": list(rec["required_ci_checks"]), "merged": bool((last := rec.get("last_reconcile") or {}).get("merged")), "merge_sha": str(last.get("merge_sha") or ""),
-            "deploy_skipped": True, "last_reconcile": last or None, "routed_repairs": dict(rec.get("routed_repairs") or {}), "event_history": list(rec.get("event_history") or []),
+            "deploy_skipped": True, "last_reconcile": last or None, "pending_repair": rec.get("pending_repair"), "routed_repairs": dict(rec.get("routed_repairs") or {}), "event_history": list(rec.get("event_history") or []),
         }
 
     def dispatch_rpc(self, args: dict[str, Any]) -> dict[str, Any]:
         """Production MCP entrypoint for handoff, event, revoke, and status readback."""
         op = str(args.get("op", "")).strip().lower()
-        if op == "handoff":
-            return self.register_assigned_pr_handoff(
+        ops: dict[str, Callable[[], dict[str, Any]]] = {
+            "handoff": lambda: self.register_assigned_pr_handoff(
                 RoutinePRBinding(
                     binding_id=str(args.get("binding_id", "")), design_approval_ref=str(args.get("design_approval_ref", "")),
                     repo=str(args.get("repo", "")), pr_number=int(args.get("pr_number", 0)), base_ref=str(args.get("base_ref", "main")),
@@ -192,28 +192,26 @@ class RoutinePREventController:
                     use_merge_queue=bool(args.get("use_merge_queue", False)),
                 ),
                 event_id=(str(args["event_id"]) if args.get("event_id") else None),
-            )
-        if op == "event":
-            return self.ingest_pr_event(RoutinePREvent(
+            ),
+            "event": lambda: self.ingest_pr_event(RoutinePREvent(
                 event_id=str(args.get("event_id", "")), event_kind=str(args.get("event_kind", "")), repo=str(args.get("repo", "")),
                 pr_number=int(args.get("pr_number", 0)), head_sha=str(args.get("head_sha", "")), base_ref=str(args.get("base_ref", "")),
                 draft=bool(args.get("draft", False)), hold_labels=tuple(str(x) for x in (args.get("hold_labels") or ())),
-            ))
-        if op == "revoke":
-            return self.revoke_binding(str(args.get("binding_id", "")), reason=str(args.get("reason", "scope_revoked")))
-        if op == "status":
-            return self.get_target_status(str(args.get("binding_id", "")))
-        raise RailViolation("invalid_routine_pr_op", f"Unsupported routine PR op: {op!r}")
+            )),
+            "revoke": lambda: self.revoke_binding(str(args.get("binding_id", "")), reason=str(args.get("reason", "scope_revoked"))),
+            "status": lambda: self.get_target_status(str(args.get("binding_id", ""))),
+        }
+        if (fn := ops.get(op)) is None:
+            raise RailViolation("invalid_routine_pr_op", f"Unsupported routine PR op: {op!r}")
+        return fn()
 
     def _event_block_reason(self, rec: dict[str, Any], ev: dict[str, Any]) -> tuple[str, str, bool] | None:
         if not rec.get("active"):
             return "blocked", "scope_revoked", False
         if ev["head_sha"] in (rec.get("prior_head_shas") or []) or (ev["event_kind"] not in ("pr_handoff", "repair_pushed", "pr_updated") and ev["head_sha"] != rec["head_sha"]):
             return "ignored", "stale_head_sha", False
-        if ev["draft"]:
-            return "held", "pr_is_draft", True
-        if ev["hold_labels"]:
-            return "held", f"hold_label_present:{','.join(ev['hold_labels'])}", True
+        if ev["draft"] or ev["hold_labels"]:
+            return "held", ("pr_is_draft" if ev["draft"] else f"hold_label_present:{','.join(ev['hold_labels'])}"), True
         return ("held", f"base_ref_mismatch:{ev['base_ref']}!={rec['base_ref']}", True) if ev["base_ref"] != rec["base_ref"] else None
 
     def ingest_pr_event(self, event: RoutinePREvent) -> dict[str, Any]:
@@ -236,7 +234,7 @@ class RoutinePREventController:
                 return {"dispatched": False, "binding_id": bid, "reason": blk[1], "deploy_skipped": True}
             if (rev_changed := ev["head_sha"] != rec["head_sha"]):
                 rec["prior_head_shas"] = [*list(rec.get("prior_head_shas") or []), rec["head_sha"]][-50:]
-            rec["head_sha"], rec["hold_reason"] = ev["head_sha"], ""
+            rec["head_sha"], rec["hold_reason"], rec["pending_repair"] = ev["head_sha"], "", (None if rev_changed else rec.get("pending_repair"))
             self._record_event(bpath, rec, ev, "dispatched", "revision_changed" if rev_changed else ev["event_kind"])
         if self.enqueue_fn is not None:
             try:
@@ -248,23 +246,29 @@ class RoutinePREventController:
             return {"dispatched": True, "queued": True, "binding_id": bid, "workflow_id": wf_id, "head_sha": ev["head_sha"], "revision_changed": rev_changed, "deploy_skipped": True}
         return {"dispatched": True, "queued": False, "binding_id": bid, "head_sha": ev["head_sha"], "revision_changed": rev_changed, "reconcile": self.process_queued_event(bid, ev["event_id"], ev["head_sha"]), "deploy_skipped": True}
 
-    def _stale_worker_reason(self, rec: dict[str, Any], expected_head_sha: str) -> tuple[str, str] | None:
-        if not rec.get("active") or rec.get("hold_reason"):
-            return "held", ("scope_revoked" if not rec.get("active") else str(rec["hold_reason"]))
+    def _stale_worker_reason(self, rec: dict[str, Any], expected_head_sha: str, *, allow_unrouted_hold: bool = False) -> tuple[str, str] | None:
+        hr = str(rec.get("hold_reason") or "")
+        if not rec.get("active") or (hr and not (allow_unrouted_hold and hr.startswith("repair_router_unconfigured:"))):
+            return "held", ("scope_revoked" if not rec.get("active") else hr)
         return ("superseded", "newer_head_sha_bound") if rec["head_sha"] != expected_head_sha else None
 
     def dispatch_pending_repair(self, pending: dict[str, Any]) -> bool:
-        """Workflow-level repair dispatch under binding lock with idempotency key and revocation/hold/head recheck."""
-        if self.repair_router is None:
-            return False
+        """Workflow-level repair dispatch under binding lock with visible unrouted hold, op key, and dedup."""
         bid, sha, rkey = str(pending["binding_id"]), str(pending["head_sha"]), f"{pending['head_sha']}:{pending['reason']}"
-        bpath, lock = self._paths(bid)
+        payload, (bpath, lock) = {**pending, "idempotency_key": f"{bid}:{rkey}"}, self._paths(bid)
         with file_lock(lock):
-            if self._stale_worker_reason((rec := self._read(bpath, bid)), sha) is not None or (rec.get("routed_repairs") or {}).get(rkey):
+            rec = self._read(bpath, bid)
+            if self._stale_worker_reason(rec, sha, allow_unrouted_hold=self.repair_router is not None) is not None or (rec.get("routed_repairs") or {}).get(rkey):
+                return False
+            is_retry = (rec.get("pending_repair") or {}).get("idempotency_key") == payload["idempotency_key"]
+            rec.update({"pending_repair": payload, "hold_reason": (f"repair_router_unconfigured:{rkey}" if self.repair_router is None else ""), "updated_at": now_utc()})
+            atomic_write_json(bpath, rec)
+            if self.repair_router is None:
+                append_audit_jsonl(self.audit_path, {"event": "routine_pr_repair_unrouted", "binding_id": bid, "head_sha": sha, "reason": str(pending["reason"]), "idempotency_key": payload["idempotency_key"]})
                 return False
             with ThreadPoolExecutor(max_workers=1) as pool:
-                pool.submit(self.repair_router, {**pending, "idempotency_key": f"{bid}:{rkey}"}).result()
-            rec.update({"routed_repairs": dict([*list((rec.get("routed_repairs") or {}).items()), (rkey, now_utc())][-20:]), "updated_at": now_utc()})
+                pool.submit(self.repair_router, {**payload, "reconcile_retry": is_retry}).result()
+            rec.update({"pending_repair": None, "routed_repairs": dict([*list((rec.get("routed_repairs") or {}).items()), (rkey, now_utc())][-20:]), "updated_at": now_utc()})
             atomic_write_json(bpath, rec)
         return True
 
@@ -322,9 +326,9 @@ def register_routine_pr_workflow(dbos_cls: Any, require_backend: Callable[[], An
 
     @dbos_cls.workflow(name="sov_control_routine_pr_workflow")
     def routine_pr_workflow(binding_id: str, event_id: str, expected_head_sha: str) -> dict[str, Any]:
-        res = reconcile_step(binding_id, event_id, expected_head_sha)
+        res, dispatched = reconcile_step(binding_id, event_id, expected_head_sha), None
         if isinstance((pending := res.pop("_pending_repair", None)), dict) and (ctrl := getattr(require_backend(), "routine_pr_controller", None)) is not None:
-            ctrl.dispatch_pending_repair(pending)
-        return {"status": "succeeded" if res.get("ok") else "failed", "kind": "routine_pr", "binding_id": binding_id, "event_id": event_id, "head_sha": expected_head_sha, "reconcile": res, "deploy_skipped": True}
+            dispatched = ctrl.dispatch_pending_repair(pending)
+        return {"status": "succeeded" if res.get("ok") else "failed", "kind": "routine_pr", "binding_id": binding_id, "event_id": event_id, "head_sha": expected_head_sha, "reconcile": res, **({} if dispatched is None else {"repair_dispatched": dispatched}), "deploy_skipped": True}
 
     return routine_pr_workflow
