@@ -246,6 +246,34 @@ class TestBoundedBudgetAndDeadlines(unittest.TestCase):
             self.assertEqual(recovered["state"], "succeeded")
             self.assertEqual(recovered["summary"], "done before crash")
 
+    def test_execution_and_recovery_share_single_completion_timestamp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec = _setup_spec(root, "sg_h2_single_ts", max_turns=1, max_tools=1, max_seconds=10, seed_target=True)
+            clock = {"now": 2000}
+            orig_persist = bounded_worker._persist_state
+
+            def _advance_after_history_persist(s: BoundedJobSpec, st: dict[str, Any], *, progress: bool = False) -> dict[str, Any]:
+                out = orig_persist(s, st, progress=progress)
+                if st.get("history") and st["history"][-1].get("tool") == "finish":
+                    # Wall clock crosses deadline AFTER finish completed and persisted at 2000 (< 2010)
+                    clock["now"] = 2010
+                return out
+
+            def _caller(prompt: str, idem: str, timeout_s: int) -> dict[str, Any]:
+                del prompt, idem, timeout_s
+                return _local_resp({"tool": "finish", "args": {"summary": "finished before deadline"}})
+
+            with (
+                mock.patch.object(bounded_worker, "_epoch_s", side_effect=lambda: clock["now"]),
+                mock.patch.object(bounded_worker, "_persist_state", side_effect=_advance_after_history_persist),
+            ):
+                res = run_bounded_coding_job(spec, model_caller=_caller)
+
+            self.assertEqual(res["status"], "succeeded")
+            self.assertEqual(res["state"], "succeeded")
+            self.assertEqual(res["summary"], "finished before deadline")
+
     def test_finish_rejects_protected_file_modified_during_unittest(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

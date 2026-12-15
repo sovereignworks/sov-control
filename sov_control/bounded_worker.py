@@ -287,7 +287,8 @@ def _step_turn(
     tool_args: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
     tool_timeout = max(1, min(20, int(state["budget"]["deadline_at"]) - _epoch_s()))
     tool_res = _execute_turn_tool(spec, state, tools, repo_dir, turn_num, tool_name, tool_args, tool_timeout)
-    if _epoch_s() >= int(state["budget"]["deadline_at"]):
+    completed_at = int(state["history"][-1]["completed_at"])
+    if completed_at >= int(state["budget"]["deadline_at"]):
         return _finalize(spec, state, status="failed", final_state="failed", error="budget_deadline_exceeded", repo_dir=repo_dir)
     if tool_name == "finish" and tool_res.get("finished"):
         tr = tool_res.get("test_result") if isinstance(tool_res.get("test_result"), dict) else None
