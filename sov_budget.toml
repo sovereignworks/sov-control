@@ -25,6 +25,8 @@ capabilities = [
   { id = "dual-port-mcp-gallery", note = "Authenticated MCP control server + read-only HTML5 gallery" },
   { id = "operator-cli", note = "Operator CLI and sov-control-approve entrypoints" },
   { id = "sov-app-pack-bridge", note = "SOV App v1.2 stdio MCP adapter and packs/sovworks-ops Expert Pack" },
+  { id = "bounded-local-worker", note = "Detached DBOS bounded local coding worker with checkpoint recovery and payload-verified dedup" },
+  { id = "health-telemetry-adapter", note = "Versioned SG-H2 to HQ G3.1 fixed-wall vs trusted-lease health telemetry adapter" },
 ]
 
 [file_statement_overrides]
