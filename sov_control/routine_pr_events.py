@@ -82,7 +82,7 @@ def _validate_binding(b: RoutinePRBinding) -> dict[str, Any]:
         "repo": repo, "pr_number": pr_num, "base_ref": base, "head_sha": sha, "prior_head_shas": [],
         "required_ci_checks": list(checks), "author_family": fam,
         "engineering_owner": validate_identifier(b.engineering_owner, "engineering_owner"),
-        "use_merge_queue": bool(b.use_merge_queue), "active": True, "revoked_reason": "", "hold_reason": "", "pending_repair": None,
+        "use_merge_queue": bool(b.use_merge_queue), "active": True, "revoked_reason": "", "hold_reason": "", "pending_repairs": {},
         "seen_event_ids": [], "routed_repairs": {}, "last_reconcile": None, "event_history": [], "created_at": ts, "updated_at": ts,
     }
 
@@ -176,7 +176,7 @@ class RoutinePREventController:
             **{k: rec[k] for k in ("binding_id", "design_approval_ref", "repo", "pr_number", "base_ref", "head_sha", "author_family", "engineering_owner")},
             "active": bool(rec["active"]), "revoked_reason": str(rec.get("revoked_reason") or ""), "hold_reason": str(rec.get("hold_reason") or ""),
             "required_ci_checks": list(rec["required_ci_checks"]), "merged": bool((last := rec.get("last_reconcile") or {}).get("merged")), "merge_sha": str(last.get("merge_sha") or ""),
-            "deploy_skipped": True, "last_reconcile": last or None, "pending_repair": rec.get("pending_repair"), "routed_repairs": dict(rec.get("routed_repairs") or {}), "event_history": list(rec.get("event_history") or []),
+            "deploy_skipped": True, "last_reconcile": last or None, "pending_repairs": dict(rec.get("pending_repairs") or {}), "routed_repairs": dict(rec.get("routed_repairs") or {}), "event_history": list(rec.get("event_history") or []),
         }
 
     def dispatch_rpc(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -233,15 +233,15 @@ class RoutinePREventController:
                 self._record_event(bpath, rec, ev, blk[0], blk[1])
                 return {"dispatched": False, "binding_id": bid, "reason": blk[1], "deploy_skipped": True}
             if (rev_changed := ev["head_sha"] != rec["head_sha"]):
-                rec["prior_head_shas"] = [*list(rec.get("prior_head_shas") or []), rec["head_sha"]][-50:]
-            rec["head_sha"], rec["hold_reason"], rec["pending_repair"] = ev["head_sha"], "", (None if rev_changed else rec.get("pending_repair"))
+                rec["prior_head_shas"], rec["pending_repairs"] = [*list(rec.get("prior_head_shas") or []), rec["head_sha"]][-50:], {}
+            rec["head_sha"], rec["hold_reason"] = ev["head_sha"], ""
             self._record_event(bpath, rec, ev, "dispatched", "revision_changed" if rev_changed else ev["event_kind"])
         if self.enqueue_fn is not None:
             try:
                 wf_id = self.enqueue_fn(bid, ev["event_id"], ev["head_sha"])
             except Exception:
                 with file_lock(lock):
-                    atomic_write_json(bpath, prev)
+                    atomic_write_json(bpath, {**prev, "routed_repairs": (cur := self._read(bpath, bid)).get("routed_repairs", {}), "pending_repairs": cur.get("pending_repairs", {}), "last_reconcile": cur.get("last_reconcile")})
                 raise
             return {"dispatched": True, "queued": True, "binding_id": bid, "workflow_id": wf_id, "head_sha": ev["head_sha"], "revision_changed": rev_changed, "deploy_skipped": True}
         return {"dispatched": True, "queued": False, "binding_id": bid, "head_sha": ev["head_sha"], "revision_changed": rev_changed, "reconcile": self.process_queued_event(bid, ev["event_id"], ev["head_sha"]), "deploy_skipped": True}
@@ -260,15 +260,16 @@ class RoutinePREventController:
             rec = self._read(bpath, bid)
             if self._stale_worker_reason(rec, sha, allow_unrouted_hold=self.repair_router is not None) is not None or (rec.get("routed_repairs") or {}).get(rkey):
                 return False
-            is_retry = (rec.get("pending_repair") or {}).get("idempotency_key") == payload["idempotency_key"]
-            rec.update({"pending_repair": payload, "hold_reason": (f"repair_router_unconfigured:{rkey}" if self.repair_router is None else ""), "updated_at": now_utc()})
+            pmap = dict(rec.get("pending_repairs") or {})
+            is_retry, pmap[rkey] = (rkey in pmap), payload
+            rec.update({"pending_repairs": pmap, "hold_reason": (f"repair_router_unconfigured:{rkey}" if self.repair_router is None else ""), "updated_at": now_utc()})
             atomic_write_json(bpath, rec)
             if self.repair_router is None:
                 append_audit_jsonl(self.audit_path, {"event": "routine_pr_repair_unrouted", "binding_id": bid, "head_sha": sha, "reason": str(pending["reason"]), "idempotency_key": payload["idempotency_key"]})
                 return False
             with ThreadPoolExecutor(max_workers=1) as pool:
                 pool.submit(self.repair_router, {**payload, "reconcile_retry": is_retry}).result()
-            rec.update({"pending_repair": None, "routed_repairs": dict([*list((rec.get("routed_repairs") or {}).items()), (rkey, now_utc())][-20:]), "updated_at": now_utc()})
+            rec.update({"pending_repairs": {k: v for k, v in pmap.items() if k != rkey}, "routed_repairs": dict([*list((rec.get("routed_repairs") or {}).items()), (rkey, now_utc())][-20:]), "updated_at": now_utc()})
             atomic_write_json(bpath, rec)
         return True
 

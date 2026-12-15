@@ -252,15 +252,16 @@ class TestRoutinePREventReplay(unittest.TestCase):
             routed: list[dict[str, Any]] = []
             def rec_fn(_b: dict[str, Any]) -> dict[str, Any]:
                 return {"ok": False, "action": "changes_requested_routed", "reason": "changes_requested", "merged": False, "deploy_skipped": True}
-            # Unconfigured router (None) -> visible hold + pending_repair + audit, never marked routed; recovers once router attached
+            # Unconfigured router (None) -> visible hold + pending_repairs + audit, never marked routed; recovers once router attached
             ctrl_none = RoutinePREventController(state_dir=root / "s_none", audit_path=root / "a0.jsonl", reconciler=rec_fn, enqueue_fn=lambda b, e, s: f"wf_{e}")
             ctrl_none.register_assigned_pr_handoff(_make_binding("bind_none"), event_id="ev_n1")
             p_none = ctrl_none.process_queued_event("bind_none", "ev_n1", SHA1, invoke_router=False)["_pending_repair"]
             self.assertFalse(ctrl_none.dispatch_pending_repair(p_none))
             st_none = ctrl_none.get_target_status("bind_none")
+            rkey0 = f"{SHA1}:changes_requested"
             self.assertEqual(st_none["routed_repairs"], {})
-            self.assertEqual(st_none["hold_reason"], f"repair_router_unconfigured:{SHA1}:changes_requested")
-            self.assertEqual(st_none["pending_repair"]["idempotency_key"], f"bind_none:{SHA1}:changes_requested")
+            self.assertEqual(st_none["hold_reason"], f"repair_router_unconfigured:{rkey0}")
+            self.assertEqual(st_none["pending_repairs"][rkey0]["idempotency_key"], f"bind_none:{rkey0}")
             self.assertIn("routine_pr_repair_unrouted", (root / "a0.jsonl").read_text(encoding="utf-8"))
             recovered: list[dict[str, Any]] = []
             ctrl_none.repair_router = recovered.append
@@ -268,7 +269,7 @@ class TestRoutinePREventReplay(unittest.TestCase):
             self.assertEqual(len(recovered), 1)
             self.assertTrue(recovered[0]["reconcile_retry"])
             self.assertEqual(ctrl_none.get_target_status("bind_none")["hold_reason"], "")
-            self.assertIsNone(ctrl_none.get_target_status("bind_none")["pending_repair"])
+            self.assertEqual(ctrl_none.get_target_status("bind_none")["pending_repairs"], {})
 
             ctrl = RoutinePREventController(state_dir=root / "state", audit_path=root / "audit.jsonl", reconciler=rec_fn, repair_router=routed.append, enqueue_fn=lambda b, e, s: f"wf_{e}")
             # Revoked, held (draft), and head-changed bindings skip dispatch fail-closed
@@ -286,11 +287,12 @@ class TestRoutinePREventReplay(unittest.TestCase):
             self.assertFalse(ctrl.dispatch_pending_repair(p_head))
             self.assertEqual(routed, [])
 
-            # Concurrent dispatch + replay -> serialized under lock, invoked once with deterministic idempotency_key
+            # Concurrent dispatch with Barrier(3) + replay -> serialized under lock, invoked once with deterministic key
             ctrl.register_assigned_pr_handoff(_make_binding("bind_idem"), event_id="ev_id1")
             p_idem = ctrl.process_queued_event("bind_idem", "ev_id1", SHA1, invoke_router=False)["_pending_repair"]
             results: list[bool] = []
-            threads = [threading.Thread(target=lambda: results.append(ctrl.dispatch_pending_repair(p_idem))) for _ in range(3)]
+            barrier = threading.Barrier(3)
+            threads = [threading.Thread(target=lambda: (barrier.wait(), results.append(ctrl.dispatch_pending_repair(p_idem)))) for _ in range(3)]
             for t in threads:
                 t.start()
             for t in threads:
@@ -384,27 +386,26 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
                     "call_id": "c_rep", "lane_key": "local/aule-llama/qwen4-35b-a3b", "family": "local",
                     "answer": json.dumps({"tool": "finish", "args": {"summary": "repaired"}}), "input_tokens": 10, "output_tokens": 10,
                 })
-                backend.routine_pr_controller.reconciler = lambda b: {
-                    "ok": False, "action": "changes_requested_routed", "reason": "changes_requested",
-                    "head_sha": b["head_sha"], "merged": False, "deploy_skipped": True,
-                }
+                backend.routine_pr_controller.reconciler = lambda b: (
+                    {"ok": True, "action": "waiting", "reason": "waiting_for_ci:test", "head_sha": b["head_sha"], "merged": False, "deploy_skipped": True}
+                    if b["binding_id"] == "bind_crash"
+                    else {"ok": False, "action": "changes_requested_routed", "reason": "changes_requested", "head_sha": b["head_sha"], "merged": False, "deploy_skipped": True}
+                )
                 rkey, deadline = f"{SHA1}:changes_requested", time.monotonic() + 25.0
 
-                # 1. Actual default adapter path (repair_router=None): visible hold + pending_repair, never falsely routed
+                # 1. Actual default adapter path (repair_router=None): visible hold + pending_repairs + repair_dispatched=False
                 self.assertIsNone(backend.routine_pr_controller.repair_router)
                 st_code, resp = self._handoff_mcp(control, jobs, "bind_def", 18, "ev_def_1")
                 self.assertEqual(st_code, 200, resp)
-                st_def: dict[str, Any] = {}
-                while time.monotonic() < deadline:
-                    st_def = backend.routine_pr_controller.get_target_status("bind_def")
-                    if st_def["hold_reason"]:
-                        break
-                    time.sleep(0.2)
+                wf_def_id = json.loads(resp["result"]["content"][0]["text"])["workflow_id"]
+                wf_def_res = backend._dbos.retrieve_workflow(wf_def_id).get_result()
+                self.assertFalse(wf_def_res["repair_dispatched"])
+                st_def = backend.routine_pr_controller.get_target_status("bind_def")
                 self.assertEqual(st_def["hold_reason"], f"repair_router_unconfigured:{rkey}")
                 self.assertEqual(st_def["routed_repairs"], {})
-                self.assertEqual(st_def["pending_repair"]["idempotency_key"], f"bind_def:{rkey}")
+                self.assertEqual(st_def["pending_repairs"][rkey]["idempotency_key"], f"bind_def:{rkey}")
 
-                # 2. Interrupted handoff: enqueue succeeds on DBOS, then crashes before routed_repairs persistence -> recovery reconciles deduplicated=True
+                # 2. Interrupted handoff starting from clean binding (no prior pending_repairs): enqueue succeeds then crashes -> recovery reconciles deduplicated=True
                 enqueued: list[dict[str, Any]] = []
                 seen_retries: list[bool] = []
                 crash_once = {"armed": True}
@@ -419,49 +420,56 @@ class TestRoutinePRDBOSQueueDispatch(unittest.TestCase):
                         checkpoint_dir=str(root / "cp"), telemetry_path=str(root / "tel.jsonl"), max_turns=2, max_tools=2, max_seconds=60,
                     )
                     enqueued.append(backend.enqueue_bounded_coding(spec))
-                    if crash_once["armed"] and payload["binding_id"] == "bind_def":
+                    if crash_once["armed"] and payload["binding_id"] == "bind_crash":
                         crash_once["armed"] = False
                         raise RuntimeError("simulated_crash_after_enqueue")
 
-                backend.routine_pr_controller.repair_router = _dbos_repair_router
+                ctrl = backend.routine_pr_controller
+                ctrl.repair_router = _dbos_repair_router
+                ctrl.register_assigned_pr_handoff(RoutinePRBinding("bind_crash", "design-ref", "sovereignworks/sov-control", 19, "main", SHA1, ("test",)), event_id="ev_cr_0")
+                # Start from clean pending_repairs == {} via direct step + interrupted dispatch
+                p_cr = {"binding_id": "bind_crash", "design_approval_ref": "design-ref", "repo": "sovereignworks/sov-control", "pr_number": 19, "head_sha": SHA1, "engineering_owner": "neon", "action": "ci_failed_routed", "reason": "ci_failed", "event_id": "ev_cr_1"}
+                rkey_ci = f"{SHA1}:ci_failed"
+                self.assertNotIn(rkey_ci, ctrl.get_target_status("bind_crash")["pending_repairs"])
                 with self.assertRaises(RuntimeError):
-                    backend.routine_pr_controller.dispatch_pending_repair(st_def["pending_repair"])
-                st_after_crash = backend.routine_pr_controller.get_target_status("bind_def")
-                self.assertEqual(st_after_crash["routed_repairs"], {})
-                self.assertIsNotNone(st_after_crash["pending_repair"])
-                self.assertTrue(backend.routine_pr_controller.dispatch_pending_repair(st_def["pending_repair"]))
-                self.assertFalse(enqueued[0]["deduplicated"])
-                self.assertTrue(enqueued[1]["deduplicated"])
-                self.assertEqual(enqueued[1]["job_id"], enqueued[0]["job_id"])
+                    ctrl.dispatch_pending_repair(p_cr)
+                st_after_crash = ctrl.get_target_status("bind_crash")
+                self.assertNotIn(rkey_ci, st_after_crash["routed_repairs"])
+                self.assertIn(rkey_ci, st_after_crash["pending_repairs"])
+                self.assertFalse(seen_retries[-1])
+                self.assertTrue(ctrl.dispatch_pending_repair(p_cr))
+                self.assertFalse(enqueued[-2]["deduplicated"])
+                self.assertTrue(enqueued[-1]["deduplicated"])
+                self.assertEqual(enqueued[-1]["job_id"], enqueued[-2]["job_id"])
                 self.assertTrue(seen_retries[-1])
-                self.assertFalse(backend.routine_pr_controller.dispatch_pending_repair(st_def["pending_repair"]))
-                st_recovered = backend.routine_pr_controller.get_target_status("bind_def")
-                self.assertIn(rkey, st_recovered["routed_repairs"])
-                self.assertIsNone(st_recovered["pending_repair"])
-                self.assertEqual(st_recovered["hold_reason"], "")
+                self.assertFalse(ctrl.dispatch_pending_repair(p_cr))
+                st_recovered = ctrl.get_target_status("bind_crash")
+                self.assertIn(rkey_ci, st_recovered["routed_repairs"])
+                self.assertNotIn(rkey_ci, st_recovered["pending_repairs"])
 
-                # 3. Normal workflow-level DBOS dispatch + distinct repair reason (ci_failed)
+                # 3. Normal workflow-level DBOS dispatch + distinct same-head reason routed through controller
+                n_before = len(enqueued)
                 st_code2, resp2 = self._handoff_mcp(control, jobs, "bind_dbos_rep", 17, "ev_dbos_rep_1")
                 self.assertEqual(st_code2, 200, resp2)
+                wf_rep_id = json.loads(resp2["result"]["content"][0]["text"])["workflow_id"]
+                self.assertTrue(backend._dbos.retrieve_workflow(wf_rep_id).get_result()["repair_dispatched"])
                 job_res: dict[str, Any] | None = None
-                st_rep: dict[str, Any] = {}
                 while time.monotonic() < deadline:
-                    st_rep = backend.routine_pr_controller.get_target_status("bind_dbos_rep")
-                    if len(enqueued) >= 3:
-                        job_res = backend.get_job(str(enqueued[2]["job_id"]))
-                        if job_res and job_res["status"] in ("succeeded", "failed") and rkey in st_rep["routed_repairs"]:
-                            break
+                    job_res = backend.get_job(str(enqueued[n_before]["job_id"]))
+                    if job_res and job_res["status"] in ("succeeded", "failed"):
+                        break
                     time.sleep(0.2)
                 self.assertIsNotNone(job_res)
                 assert job_res is not None
                 self.assertEqual(job_res["status"], "succeeded", job_res)
-                self.assertIn(rkey, st_rep["routed_repairs"])
-                _dbos_repair_router({"binding_id": "bind_dbos_rep", "head_sha": SHA1, "reason": "ci_failed", "idempotency_key": f"bind_dbos_rep:{SHA1}:ci_failed"})
-                self.assertFalse(enqueued[3]["deduplicated"])
-                self.assertNotEqual(enqueued[3]["job_id"], enqueued[2]["job_id"])
+                self.assertIn(rkey, ctrl.get_target_status("bind_dbos_rep")["routed_repairs"])
+                p_distinct = {"binding_id": "bind_dbos_rep", "design_approval_ref": "design-approved-20261215-sgh2", "repo": "sovereignworks/sov-control", "pr_number": 17, "head_sha": SHA1, "engineering_owner": "neon", "action": "ci_failed_routed", "reason": "ci_failed", "event_id": "ev_dbos_rep_2"}
+                self.assertTrue(ctrl.dispatch_pending_repair(p_distinct))
+                self.assertFalse(enqueued[-1]["deduplicated"])
+                self.assertNotEqual(enqueued[-1]["job_id"], enqueued[n_before]["job_id"])
                 j2: dict[str, Any] | None = None
                 while time.monotonic() < deadline:
-                    j2 = backend.get_job(str(enqueued[3]["job_id"]))
+                    j2 = backend.get_job(str(enqueued[-1]["job_id"]))
                     if j2 and j2["status"] in ("succeeded", "failed"):
                         break
                     time.sleep(0.2)
