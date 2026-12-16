@@ -204,6 +204,9 @@ class BundleGallery:
 
 
 SPECIALIST_SCOPE = "specialist_code_auditor"
+HQ_OPS_SCOPE = "specialist_hq_ops"
+HQ_AULE_SCOPE = "specialist_hq_aule"
+_HQ_OPS_SCOPES = frozenset({HQ_OPS_SCOPE, HQ_AULE_SCOPE})
 SPECIALIST_TOOL_CATALOG: list[dict[str, Any]] = [
     {
         "name": "invoke_specialist_code_auditor",
@@ -226,35 +229,91 @@ SPECIALIST_TOOL_CATALOG: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "required": ["workflow_id"], "properties": {"workflow_id": {"type": "string"}}},
     },
 ]
+HQ_OPS_TOOL_CATALOG: list[dict[str, Any]] = [
+    {
+        "name": "invoke_specialist_hq_ops",
+        "description": "Invoke opt-in host-pinned read-only HQ Operations (hq_ops / ops_triage.v1) role using approved persistent memory snapshot.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["request_id", "job_id", "owner"],
+            "properties": {
+                "request_id": {"type": "string"},
+                "job_id": {"type": "string"},
+                "owner": {"type": "string"},
+                "heartbeat_age_s": {},
+                "progress_age_s": {},
+                "stall_after_s": {"type": "number"},
+                "wait": {"type": "boolean"},
+                "include_explanation": {"type": "boolean"},
+            },
+        },
+    },
+    SPECIALIST_TOOL_CATALOG[1],
+]
+HQ_AULE_TOOL_CATALOG: list[dict[str, Any]] = [
+    {**HQ_OPS_TOOL_CATALOG[0], "name": "invoke_specialist_hq_aule"},
+    SPECIALIST_TOOL_CATALOG[1],
+]
 SPECIALIST_TOOLS = frozenset(t["name"] for t in SPECIALIST_TOOL_CATALOG)
+HQ_OPS_TOOLS = frozenset(t["name"] for t in HQ_OPS_TOOL_CATALOG)
+HQ_AULE_TOOLS = frozenset(t["name"] for t in HQ_AULE_TOOL_CATALOG)
+_SCOPE_TOOL_SETS: dict[str, frozenset[str]] = {
+    SPECIALIST_SCOPE: SPECIALIST_TOOLS,
+    HQ_OPS_SCOPE: HQ_OPS_TOOLS,
+    HQ_AULE_SCOPE: HQ_AULE_TOOLS,
+}
 _INVOKE_KEYS = frozenset({"request_id", "task", "evidence_refs", "alias", "continue_workflow_id"})
+_HQ_AULE_INVOKE_KEYS = frozenset({"request_id", "job_id", "owner", "heartbeat_age_s", "progress_age_s", "stall_after_s", "wait", "include_explanation"})
 
 
 def specialist_catalog_for(scope: str, default_catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return SPECIALIST_TOOL_CATALOG if scope == SPECIALIST_SCOPE else default_catalog
+    if scope == SPECIALIST_SCOPE:
+        return SPECIALIST_TOOL_CATALOG
+    if scope == HQ_OPS_SCOPE:
+        return HQ_OPS_TOOL_CATALOG
+    if scope == HQ_AULE_SCOPE:
+        return HQ_AULE_TOOL_CATALOG
+    return default_catalog
 
 
 def dispatch_specialist_scope(
     bridge: SpecialistControlBridge | None, *, scope: str, principal: str, name: str, args: dict[str, Any],
 ) -> dict[str, Any]:
-    if bridge is None or name not in SPECIALIST_TOOLS:
+    allowed = _SCOPE_TOOL_SETS.get(scope, frozenset())
+    if bridge is None or name not in allowed:
+        raise AuthError(f"tool_forbidden_for_scope:{name}:{scope}")
+    if scope == SPECIALIST_SCOPE and not bridge.has_code_auditor:
+        raise AuthError(f"tool_forbidden_for_scope:{name}:{scope}")
+    if scope in _HQ_OPS_SCOPES and not bridge.has_hq_aule:
         raise AuthError(f"tool_forbidden_for_scope:{name}:{scope}")
     return bridge.dispatch(principal=principal, name=name, args=args)
 
 
 class SpecialistControlBridge:
-    """Opt-in host-pinned bridge for tool-free code_auditor invocation & durable result lookup."""
+    """Opt-in host-pinned bridge for tool-free code_auditor and hq_aule/ops_triage.v1 invocation & lookup."""
 
     def __init__(
         self,
         *,
-        invoke_fn: Callable[..., dict[str, Any]],
+        invoke_fn: Callable[..., dict[str, Any]] | None = None,
         result_fn: Callable[..., dict[str, Any]],
-        evidence_catalog: dict[str, dict[str, str]],
+        evidence_catalog: dict[str, dict[str, str]] | None = None,
+        hq_aule_invoke_fn: Callable[..., dict[str, Any]] | None = None,
+        hq_aule_pack_path: Path | None = None,
     ) -> None:
         self._invoke_fn = invoke_fn
         self._result_fn = result_fn
-        self._evidence_catalog = {k: dict(v) for k, v in evidence_catalog.items()}
+        self._evidence_catalog = {k: dict(v) for k, v in (evidence_catalog or {}).items()}
+        self._hq_aule_invoke_fn = hq_aule_invoke_fn
+        self._hq_aule_pack_path = Path(hq_aule_pack_path) if hq_aule_pack_path is not None else None
+
+    @property
+    def has_code_auditor(self) -> bool:
+        return self._invoke_fn is not None
+
+    @property
+    def has_hq_aule(self) -> bool:
+        return self._hq_aule_invoke_fn is not None and self._hq_aule_pack_path is not None
 
     def _resolve_evidence(self, raw_refs: Any) -> list[dict[str, str]]:
         if raw_refs is None:
@@ -268,6 +327,42 @@ class SpecialistControlBridge:
             out.append(dict(self._evidence_catalog[ref]))
         return out
 
+    def _dispatch_code_auditor(self, principal: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self._invoke_fn is None:
+            raise AuthError("tool_forbidden_for_scope:invoke_specialist_code_auditor:disabled")
+        if extra := sorted(set(args) - _INVOKE_KEYS):
+            raise RailViolation("unexpected_arguments", f"Unexpected arguments: {', '.join(extra)}")
+        return self._invoke_fn(
+            caller=principal,
+            role_id="code_auditor",
+            request_id=str(args.get("request_id") or ""),
+            task=str(args.get("task") or ""),
+            host_evidence=self._resolve_evidence(args.get("evidence_refs")),
+            requested_alias=str(args["alias"]) if args.get("alias") is not None else None,
+            continue_workflow_id=str(args["continue_workflow_id"]) if args.get("continue_workflow_id") is not None else None,
+        )
+
+    def _dispatch_hq_aule(self, principal: str, args: dict[str, Any]) -> dict[str, Any]:
+        if self._hq_aule_invoke_fn is None or self._hq_aule_pack_path is None:
+            raise AuthError("tool_forbidden_for_scope:invoke_specialist_hq_aule:disabled")
+        if extra := sorted(set(args) - _HQ_AULE_INVOKE_KEYS):
+            raise RailViolation("unexpected_arguments", f"Unexpected arguments: {', '.join(extra)}")
+        wait_raw = args.get("wait", True)
+        if not isinstance(wait_raw, bool):
+            raise RailViolation("invalid_argument", "wait must be a boolean")
+        inc_exp = args.get("include_explanation", False)
+        if not isinstance(inc_exp, bool):
+            raise RailViolation("invalid_argument", "include_explanation must be a boolean")
+        triage_input = {k: args[k] for k in ("job_id", "owner", "heartbeat_age_s", "progress_age_s", "stall_after_s") if k in args}
+        return self._hq_aule_invoke_fn(
+            caller=principal,
+            request_id=str(args.get("request_id") or ""),
+            triage_input=triage_input,
+            pack_path=self._hq_aule_pack_path,
+            wait=wait_raw,
+            include_explanation=inc_exp,
+        )
+
     def dispatch(self, *, principal: str, name: str, args: dict[str, Any]) -> dict[str, Any]:
         try:
             if name == "get_specialist_result":
@@ -275,17 +370,9 @@ class SpecialistControlBridge:
                     raise RailViolation("unexpected_arguments", f"Unexpected arguments: {', '.join(extra)}")
                 return self._result_fn(str(args.get("workflow_id") or ""), caller=principal)
             if name == "invoke_specialist_code_auditor":
-                if extra := sorted(set(args) - _INVOKE_KEYS):
-                    raise RailViolation("unexpected_arguments", f"Unexpected arguments: {', '.join(extra)}")
-                return self._invoke_fn(
-                    caller=principal,
-                    role_id="code_auditor",
-                    request_id=str(args.get("request_id") or ""),
-                    task=str(args.get("task") or ""),
-                    host_evidence=self._resolve_evidence(args.get("evidence_refs")),
-                    requested_alias=str(args["alias"]) if args.get("alias") is not None else None,
-                    continue_workflow_id=str(args["continue_workflow_id"]) if args.get("continue_workflow_id") is not None else None,
-                )
+                return self._dispatch_code_auditor(principal, args)
+            if name in ("invoke_specialist_hq_ops", "invoke_specialist_hq_aule"):
+                return self._dispatch_hq_aule(principal, args)
             raise RailViolation("unknown_tool", f"Unknown specialist tool: {name}")
         except PermissionError as exc:
             raise AuthError(str(exc)) from None
@@ -324,15 +411,7 @@ def _specialist_http_json(opener: urllib.request.OpenerDirector, url: str, token
         return 0, {"error": str(exc)[:300]}
 
 
-def build_specialist_bridge(
-    *, catalog_path: Path, agent_url: str, agent_token: str,
-) -> SpecialistControlBridge:
-    """Opt-in builder wiring sov_workflow.specialist_roles over HTTP to sov-agent (default disabled)."""
-    catalog = load_specialist_evidence_catalog(catalog_path)
-    try:
-        mod = importlib.import_module("sov_workflow.specialist_roles")
-    except ImportError as exc:
-        raise RailViolation("specialist_workflow_unavailable", f"sov_workflow.specialist_roles unavailable: {exc}") from exc
+def _make_specialist_broker_caller(agent_url: str, agent_token: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
     base, token, opener = agent_url.rstrip("/"), agent_token.strip(), urllib.request.build_opener(_NoRedirect())
 
     def _call(req: dict[str, Any]) -> dict[str, Any]:
@@ -346,5 +425,34 @@ def build_specialist_bridge(
         _, att = _specialist_http_json(opener, f"{base}/v1/calls/{run['id']}/attestation", token)
         return {**run, "call_id": run["id"], "attestation": att}
 
-    mod.configure_specialist_caller(_call, adapter_enforces_tool_subset=False)
-    return SpecialistControlBridge(invoke_fn=mod.invoke_specialist_role, result_fn=mod.get_specialist_result, evidence_catalog=catalog)
+    return _call
+
+
+def build_specialist_bridge(
+    *,
+    catalog_path: Path | None = None,
+    hq_aule_pack_path: Path | None = None,
+    agent_url: str,
+    agent_token: str,
+) -> SpecialistControlBridge:
+    """Opt-in builder wiring sov_workflow.specialist_roles over HTTP to sov-agent (default disabled)."""
+    if catalog_path is None and hq_aule_pack_path is None:
+        raise RailViolation("invalid_specialist_config", "At least one of catalog_path or hq_aule_pack_path is required")
+    catalog = load_specialist_evidence_catalog(catalog_path) if catalog_path is not None else None
+    try:
+        mod = importlib.import_module("sov_workflow.specialist_roles")
+    except ImportError as exc:
+        raise RailViolation("specialist_workflow_unavailable", f"sov_workflow.specialist_roles unavailable: {exc}") from exc
+    if hq_aule_pack_path is not None:
+        try:
+            mod.load_hq_aule_pack(hq_aule_pack_path)
+        except (OSError, ValueError) as exc:
+            raise RailViolation("invalid_hq_aule_pack", f"Cannot load hq_aule pack: {exc}") from exc
+    mod.configure_specialist_caller(_make_specialist_broker_caller(agent_url, agent_token), adapter_enforces_tool_subset=False)
+    return SpecialistControlBridge(
+        invoke_fn=mod.invoke_specialist_role if catalog is not None else None,
+        result_fn=mod.get_specialist_result,
+        evidence_catalog=catalog,
+        hq_aule_invoke_fn=mod.invoke_hq_aule_triage if hq_aule_pack_path is not None else None,
+        hq_aule_pack_path=hq_aule_pack_path,
+    )
