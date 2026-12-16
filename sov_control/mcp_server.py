@@ -17,6 +17,7 @@ from . import __version__
 from .clients import (
     HQ_AULE_SCOPE,
     HQ_AULE_TOOLS,
+    HQ_OPS_SCOPE,
     SPECIALIST_SCOPE,
     SPECIALIST_TOOLS,
     BundleGallery,
@@ -91,7 +92,7 @@ def _allowed_tools_for(
         return AGENT_TOOLS
     if scope == SPECIALIST_SCOPE and specialist_bridge is not None and specialist_bridge.has_code_auditor:
         return SPECIALIST_TOOLS
-    if scope == HQ_AULE_SCOPE and specialist_bridge is not None and specialist_bridge.has_hq_aule:
+    if scope in (HQ_OPS_SCOPE, HQ_AULE_SCOPE) and specialist_bridge is not None and specialist_bridge.has_hq_aule:
         return HQ_AULE_TOOLS
     return frozenset()
 
@@ -238,7 +239,7 @@ def _dispatch_mcp_call(
     args: dict[str, Any],
     specialist_bridge: SpecialistControlBridge | None,
 ) -> dict[str, Any]:
-    if scope in (SPECIALIST_SCOPE, HQ_AULE_SCOPE):
+    if scope in (SPECIALIST_SCOPE, HQ_OPS_SCOPE, HQ_AULE_SCOPE):
         return dispatch_specialist_scope(specialist_bridge, scope=scope, principal=principal, name=name, args=args)
     if name == "dispatch_routine_pr":
         if (ctrl := getattr(jobs.workflow_backend, "routine_pr_controller", None)) is None:
@@ -618,7 +619,7 @@ def load_tokens_file(path: Path) -> dict[str, dict[str, str]]:
         raise ValueError("invalid_control_tokens_file")
     out: dict[str, dict[str, str]] = {}
     for tok, info in data.items():
-        if isinstance(tok, str) and tok.strip() and isinstance(info, dict) and info.get("scope") in ("cockpit", "human", SPECIALIST_SCOPE, HQ_AULE_SCOPE):
+        if isinstance(tok, str) and tok.strip() and isinstance(info, dict) and info.get("scope") in ("cockpit", "human", SPECIALIST_SCOPE, HQ_OPS_SCOPE, HQ_AULE_SCOPE):
             out[tok.strip()] = {"principal": str(info.get("principal") or info["scope"]), "scope": str(info["scope"])}
     if not out:
         raise ValueError("no_valid_tokens_loaded")

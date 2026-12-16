@@ -204,7 +204,9 @@ class BundleGallery:
 
 
 SPECIALIST_SCOPE = "specialist_code_auditor"
+HQ_OPS_SCOPE = "specialist_hq_ops"
 HQ_AULE_SCOPE = "specialist_hq_aule"
+_HQ_OPS_SCOPES = frozenset({HQ_OPS_SCOPE, HQ_AULE_SCOPE})
 SPECIALIST_TOOL_CATALOG: list[dict[str, Any]] = [
     {
         "name": "invoke_specialist_code_auditor",
@@ -227,10 +229,10 @@ SPECIALIST_TOOL_CATALOG: list[dict[str, Any]] = [
         "inputSchema": {"type": "object", "required": ["workflow_id"], "properties": {"workflow_id": {"type": "string"}}},
     },
 ]
-HQ_AULE_TOOL_CATALOG: list[dict[str, Any]] = [
+HQ_OPS_TOOL_CATALOG: list[dict[str, Any]] = [
     {
-        "name": "invoke_specialist_hq_aule",
-        "description": "Invoke opt-in host-pinned read-only hq_aule / ops_triage.v1 role using approved persistent memory snapshot.",
+        "name": "invoke_specialist_hq_ops",
+        "description": "Invoke opt-in host-pinned read-only HQ Operations (hq_ops / ops_triage.v1) role using approved persistent memory snapshot.",
         "inputSchema": {
             "type": "object",
             "required": ["request_id", "job_id", "owner"],
@@ -238,8 +240,8 @@ HQ_AULE_TOOL_CATALOG: list[dict[str, Any]] = [
                 "request_id": {"type": "string"},
                 "job_id": {"type": "string"},
                 "owner": {"type": "string"},
-                "heartbeat_age_s": {"type": ["number", "null"]},
-                "progress_age_s": {"type": ["number", "null"]},
+                "heartbeat_age_s": {},
+                "progress_age_s": {},
                 "stall_after_s": {"type": "number"},
                 "wait": {"type": "boolean"},
             },
@@ -247,8 +249,13 @@ HQ_AULE_TOOL_CATALOG: list[dict[str, Any]] = [
     },
     SPECIALIST_TOOL_CATALOG[1],
 ]
+HQ_AULE_TOOL_CATALOG: list[dict[str, Any]] = [
+    {**HQ_OPS_TOOL_CATALOG[0], "name": "invoke_specialist_hq_aule"},
+    SPECIALIST_TOOL_CATALOG[1],
+]
 SPECIALIST_TOOLS = frozenset(t["name"] for t in SPECIALIST_TOOL_CATALOG)
-HQ_AULE_TOOLS = frozenset(t["name"] for t in HQ_AULE_TOOL_CATALOG)
+HQ_OPS_TOOLS = frozenset({"invoke_specialist_hq_ops", "invoke_specialist_hq_aule", "get_specialist_result"})
+HQ_AULE_TOOLS = HQ_OPS_TOOLS
 _INVOKE_KEYS = frozenset({"request_id", "task", "evidence_refs", "alias", "continue_workflow_id"})
 _HQ_AULE_INVOKE_KEYS = frozenset({"request_id", "job_id", "owner", "heartbeat_age_s", "progress_age_s", "stall_after_s", "wait"})
 
@@ -256,6 +263,8 @@ _HQ_AULE_INVOKE_KEYS = frozenset({"request_id", "job_id", "owner", "heartbeat_ag
 def specialist_catalog_for(scope: str, default_catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if scope == SPECIALIST_SCOPE:
         return SPECIALIST_TOOL_CATALOG
+    if scope == HQ_OPS_SCOPE:
+        return HQ_OPS_TOOL_CATALOG
     if scope == HQ_AULE_SCOPE:
         return HQ_AULE_TOOL_CATALOG
     return default_catalog
@@ -264,12 +273,12 @@ def specialist_catalog_for(scope: str, default_catalog: list[dict[str, Any]]) ->
 def dispatch_specialist_scope(
     bridge: SpecialistControlBridge | None, *, scope: str, principal: str, name: str, args: dict[str, Any],
 ) -> dict[str, Any]:
-    allowed = SPECIALIST_TOOLS if scope == SPECIALIST_SCOPE else (HQ_AULE_TOOLS if scope == HQ_AULE_SCOPE else frozenset())
+    allowed = SPECIALIST_TOOLS if scope == SPECIALIST_SCOPE else (HQ_OPS_TOOLS if scope in _HQ_OPS_SCOPES else frozenset())
     if bridge is None or name not in allowed:
         raise AuthError(f"tool_forbidden_for_scope:{name}:{scope}")
     if scope == SPECIALIST_SCOPE and not bridge.has_code_auditor:
         raise AuthError(f"tool_forbidden_for_scope:{name}:{scope}")
-    if scope == HQ_AULE_SCOPE and not bridge.has_hq_aule:
+    if scope in _HQ_OPS_SCOPES and not bridge.has_hq_aule:
         raise AuthError(f"tool_forbidden_for_scope:{name}:{scope}")
     return bridge.dispatch(principal=principal, name=name, args=args)
 
@@ -352,7 +361,7 @@ class SpecialistControlBridge:
                 return self._result_fn(str(args.get("workflow_id") or ""), caller=principal)
             if name == "invoke_specialist_code_auditor":
                 return self._dispatch_code_auditor(principal, args)
-            if name == "invoke_specialist_hq_aule":
+            if name in ("invoke_specialist_hq_ops", "invoke_specialist_hq_aule"):
                 return self._dispatch_hq_aule(principal, args)
             raise RailViolation("unknown_tool", f"Unknown specialist tool: {name}")
         except PermissionError as exc:
