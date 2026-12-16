@@ -244,6 +244,7 @@ HQ_OPS_TOOL_CATALOG: list[dict[str, Any]] = [
                 "progress_age_s": {},
                 "stall_after_s": {"type": "number"},
                 "wait": {"type": "boolean"},
+                "include_explanation": {"type": "boolean"},
             },
         },
     },
@@ -257,7 +258,7 @@ SPECIALIST_TOOLS = frozenset(t["name"] for t in SPECIALIST_TOOL_CATALOG)
 HQ_OPS_TOOLS = frozenset({"invoke_specialist_hq_ops", "invoke_specialist_hq_aule", "get_specialist_result"})
 HQ_AULE_TOOLS = HQ_OPS_TOOLS
 _INVOKE_KEYS = frozenset({"request_id", "task", "evidence_refs", "alias", "continue_workflow_id"})
-_HQ_AULE_INVOKE_KEYS = frozenset({"request_id", "job_id", "owner", "heartbeat_age_s", "progress_age_s", "stall_after_s", "wait"})
+_HQ_AULE_INVOKE_KEYS = frozenset({"request_id", "job_id", "owner", "heartbeat_age_s", "progress_age_s", "stall_after_s", "wait", "include_explanation"})
 
 
 def specialist_catalog_for(scope: str, default_catalog: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -344,6 +345,9 @@ class SpecialistControlBridge:
         wait_raw = args.get("wait", True)
         if not isinstance(wait_raw, bool):
             raise RailViolation("invalid_argument", "wait must be a boolean")
+        inc_exp = args.get("include_explanation", False)
+        if not isinstance(inc_exp, bool):
+            raise RailViolation("invalid_argument", "include_explanation must be a boolean")
         triage_input = {k: args[k] for k in ("job_id", "owner", "heartbeat_age_s", "progress_age_s", "stall_after_s") if k in args}
         return self._hq_aule_invoke_fn(
             caller=principal,
@@ -351,6 +355,7 @@ class SpecialistControlBridge:
             triage_input=triage_input,
             pack_path=self._hq_aule_pack_path,
             wait=wait_raw,
+            include_explanation=inc_exp,
         )
 
     def dispatch(self, *, principal: str, name: str, args: dict[str, Any]) -> dict[str, Any]:

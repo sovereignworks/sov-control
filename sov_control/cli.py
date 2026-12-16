@@ -132,6 +132,7 @@ _CLIENT_SUBCOMMANDS: tuple[tuple[str, str, tuple[tuple[str, dict[str, object]], 
         ("--progress-age-s", {"type": float, "default": None}),
         ("--stall-after-s", {"type": float, "default": 300.0}),
         ("--no-wait", {"action": "store_true"}),
+        ("--include-explanation", {"action": "store_true"}),
     )),
     ("hq-ops-result", "Fetch persisted/in-flight HQ Operations result by durable workflow_id over /mcp", (
         ("--url", {"default": "http://127.0.0.1:18785"}),
@@ -148,6 +149,7 @@ _CLIENT_SUBCOMMANDS: tuple[tuple[str, str, tuple[tuple[str, dict[str, object]], 
         ("--progress-age-s", {"type": float, "default": None}),
         ("--stall-after-s", {"type": float, "default": 300.0}),
         ("--no-wait", {"action": "store_true"}),
+        ("--include-explanation", {"action": "store_true"}),
     )),
     ("hq-aule-result", "Legacy alias for hq-ops-result", (
         ("--url", {"default": "http://127.0.0.1:18785"}),
@@ -189,6 +191,7 @@ def _dispatch_client_cmd(args: argparse.Namespace) -> int | None:
             "request_id": args.request_id, "job_id": args.job_id, "owner": args.owner,
             "heartbeat_age_s": args.heartbeat_age_s, "progress_age_s": args.progress_age_s,
             "stall_after_s": args.stall_after_s, "wait": not bool(args.no_wait),
+            "include_explanation": bool(args.include_explanation),
         }
         tool_name = "invoke_specialist_hq_ops" if args.cmd == "hq-ops-invoke" else "invoke_specialist_hq_aule"
         return _post_mcp_tool(args.url, load_secret_file(Path(args.token_file)), tool_name, t_args)

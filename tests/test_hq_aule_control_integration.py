@@ -83,16 +83,16 @@ class _InRepoHQAuleStub:
         self._by_key: dict[tuple[str, str], dict[str, Any]] = {}
         self._by_wf: dict[str, dict[str, Any]] = {}
 
-    def invoke(self, *, caller: str, request_id: str, triage_input: dict[str, Any], pack_path: Path, wait: bool = True) -> dict[str, Any]:
+    def invoke(self, *, caller: str, request_id: str, triage_input: dict[str, Any], pack_path: Path, wait: bool = True, include_explanation: bool = False) -> dict[str, Any]:
         pack = json.loads(pack_path.read_text(encoding="utf-8"))
         mem = pack["memory_snapshot"][0]
-        sig = json.dumps({"in": triage_input, "mid": mem["memory_id"]}, sort_keys=True)
+        sig = json.dumps({"in": triage_input, "mid": mem["memory_id"], "exp": include_explanation}, sort_keys=True)
         key = (caller, request_id)
         if key in self._by_key:
             if self._by_key[key]["_sig"] != sig:
                 raise RuntimeError("idempotency_conflict")
             return {**self._by_key[key]["rec"], "duplicate": True}
-        self.calls.append({"caller": caller, "request_id": request_id, "triage_input": triage_input, "wait": wait})
+        self.calls.append({"caller": caller, "request_id": request_id, "triage_input": triage_input, "wait": wait, "include_explanation": include_explanation})
         wf_id = f"specialist:{caller}:hq_ops:{request_id}"
         rec = {"ok": True, "completed": True, "caller": caller, "role_id": "hq_ops", "skill_version": "ops_triage.v1", "memory_id": mem["memory_id"], "scheduler_owner": mem["content"]["scheduler_owner"], "workflow_id": wf_id, "no_autonomous_actions": True}
         self._by_key[key] = {"_sig": sig, "rec": rec}
@@ -180,12 +180,15 @@ class TestHQAuleControlIntegration(unittest.TestCase):
                 broker_calls.append(body)
                 time.sleep(0.35)  # Guarantees caller --no-wait exits BEFORE broker finishes.
                 prompt = str(body.get("prompt") or "")
-                # On m1 deliberately return disagreeing model prose to prove authoritative DBOS deterministic verdict stands!
-                if "scheduler_owner=HQ" in prompt:
+                # Simulate broker failure for explicit-failure check, disagreeing prose on m1, agreeing prose on m2.
+                if '"job_id": "fail-broker"' in prompt:
+                    out = json.dumps({"id": f"sim-{len(broker_calls)}", "state": "failed", "family": "local", "lane_key": "local/aule-llama/qwen4-35b-a3b", "answer": "", "error": "unavailable"}).encode("utf-8")
+                elif "scheduler_owner=HQ" in prompt:
                     ans = json.dumps({"state": "progressing", "next_owner": "wrong_model_owner", "reason": "disagreeing prose"})
+                    out = json.dumps({"id": f"sim-{len(broker_calls)}", "state": "done", "family": "local", "lane_key": "local/aule-llama/qwen4-35b-a3b", "answer": ans}).encode("utf-8")
                 else:
                     ans = json.dumps({"state": "stalled", "next_owner": "Neon", "skill_version": "ops_triage.v1", "memory_id": "m2", "memory_revision": "1", "evidence_refs": ["synthetic:decision-0002"], "no_autonomous_actions": True})
-                out = json.dumps({"id": f"sim-{len(broker_calls)}", "state": "done", "family": "local", "lane_key": "local/aule-llama/qwen4-35b-a3b", "answer": ans}).encode("utf-8")
+                    out = json.dumps({"id": f"sim-{len(broker_calls)}", "state": "done", "family": "local", "lane_key": "local/aule-llama/qwen4-35b-a3b", "answer": ans}).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(out)))
@@ -237,8 +240,14 @@ class TestHQAuleControlIntegration(unittest.TestCase):
 
                 srv1, p1 = _start_server()
                 try:
-                    # 1. Detached CLI invoke exits BEFORE broker completes (no TTY!).
-                    sub = _cli(["hq-ops-invoke", "--url", f"http://127.0.0.1:{p1}", "--token-file", str(root / "tok_hq.txt"), "--request-id", "req-e2e-1", "--job-id", "sched-42", "--owner", "worker-alpha", "--heartbeat-age-s", "15", "--progress-age-s", "420", "--no-wait"])
+                    # 0. Routine triage default (no --include-explanation): rules-only, ZERO broker calls!
+                    r0 = _cli(["hq-ops-invoke", "--url", f"http://127.0.0.1:{p1}", "--token-file", str(root / "tok_hq.txt"), "--request-id", "req-e2e-rules", "--job-id", "sched-42", "--owner", "worker-alpha", "--heartbeat-age-s", "15", "--progress-age-s", "420"])
+                    self.assertEqual(r0.returncode, 0, r0.stderr)
+                    r0_json = json.loads(r0.stdout)
+                    self.assertEqual((r0_json["ok"], r0_json["state"], r0_json["verdict_ok"], r0_json["state_classification"], r0_json["next_owner"], r0_json["explanation_status"], len(broker_calls)), (True, "done", True, "stalled", "HQ", "skipped", 0))
+
+                    # 1. Explicit --include-explanation detached CLI invoke exits BEFORE broker completes (no TTY!).
+                    sub = _cli(["hq-ops-invoke", "--url", f"http://127.0.0.1:{p1}", "--token-file", str(root / "tok_hq.txt"), "--request-id", "req-e2e-1", "--job-id", "sched-42", "--owner", "worker-alpha", "--heartbeat-age-s", "15", "--progress-age-s", "420", "--include-explanation", "--no-wait"])
                     self.assertEqual(sub.returncode, 0, sub.stderr)
                     sub_json = json.loads(sub.stdout)
                     self.assertTrue(sub_json["accepted"] and not sub_json["completed"])
@@ -259,9 +268,9 @@ class TestHQAuleControlIntegration(unittest.TestCase):
                     self.assertEqual(len(broker_calls), 1)
 
                     # 3. Duplicate replay -> ZERO extra broker invocation; changed payload & other caller denied!
-                    dup = _cli(["hq-ops-invoke", "--url", f"http://127.0.0.1:{p1}", "--token-file", str(root / "tok_hq.txt"), "--request-id", "req-e2e-1", "--job-id", "sched-42", "--owner", "worker-alpha", "--heartbeat-age-s", "15", "--progress-age-s", "420"])
+                    dup = _cli(["hq-ops-invoke", "--url", f"http://127.0.0.1:{p1}", "--token-file", str(root / "tok_hq.txt"), "--request-id", "req-e2e-1", "--job-id", "sched-42", "--owner", "worker-alpha", "--heartbeat-age-s", "15", "--progress-age-s", "420", "--include-explanation"])
                     self.assertEqual((dup.returncode, json.loads(dup.stdout)["duplicate"], len(broker_calls)), (0, True, 1))
-                    bad = _cli(["hq-ops-invoke", "--url", f"http://127.0.0.1:{p1}", "--token-file", str(root / "tok_hq.txt"), "--request-id", "req-e2e-1", "--job-id", "sched-42", "--owner", "worker-alpha", "--heartbeat-age-s", "15", "--progress-age-s", "999"])
+                    bad = _cli(["hq-ops-invoke", "--url", f"http://127.0.0.1:{p1}", "--token-file", str(root / "tok_hq.txt"), "--request-id", "req-e2e-1", "--job-id", "sched-42", "--owner", "worker-alpha", "--heartbeat-age-s", "15", "--progress-age-s", "999", "--include-explanation"])
                     self.assertNotEqual(bad.returncode, 0)
                     oth = _cli(["hq-ops-result", "--url", f"http://127.0.0.1:{p1}", "--token-file", str(root / "tok_other.txt"), "--workflow-id", wf_id])
                     self.assertNotEqual(oth.returncode, 0)
@@ -277,17 +286,22 @@ class TestHQAuleControlIntegration(unittest.TestCase):
                     self.assertEqual(prev_after.returncode, 0, prev_after.stderr)
                     prev_json = json.loads(prev_after.stdout)
                     self.assertEqual((prev_json["memory_id"], prev_json["next_owner"], prev_json["pack_sha256"]), ("m1", "HQ", _M1_SHA))
-                    r2 = _cli(["hq-ops-invoke", "--url", f"http://127.0.0.1:{p2}", "--token-file", str(root / "tok_hq.txt"), "--request-id", "req-e2e-2", "--job-id", "sched-42", "--owner", "worker-alpha", "--heartbeat-age-s", "15", "--progress-age-s", "420"])
+                    r2 = _cli(["hq-ops-invoke", "--url", f"http://127.0.0.1:{p2}", "--token-file", str(root / "tok_hq.txt"), "--request-id", "req-e2e-2", "--job-id", "sched-42", "--owner", "worker-alpha", "--heartbeat-age-s", "15", "--progress-age-s", "420", "--include-explanation"])
                     self.assertEqual(r2.returncode, 0, r2.stderr)
                     r2_json = json.loads(r2.stdout)
                     self.assertEqual((r2_json["memory_id"], r2_json["state_classification"], r2_json["next_owner"], r2_json["pack_sha256"], r2_json["model_prose_agreed"], len(broker_calls)), ("m2", "stalled", "Neon", _M2_SHA, True, 2))
-                    # 5. Invalid telemetry over no-TTY HTTP/MCP -> authoritative unknown + Neon; invalid stall_after_s refused with 0 extra broker calls.
-                    st_bad_tel, b_bad_tel = _post_mcp(p2, "tok_hq", {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "invoke_specialist_hq_ops", "arguments": {"request_id": "req-e2e-bad-tel", "job_id": "trial", "owner": "worker", "heartbeat_age_s": -5, "progress_age_s": 10, "stall_after_s": 300}}})
+                    # 5. Invalid telemetry over no-TTY HTTP/MCP (rules-only default -> 0 extra broker calls); explicit null/zero stall_after_s refused; broker failure preserves ok=False + verified verdict!
+                    st_bad_tel, b_bad_tel = _post_mcp(p2, "tok_hq", {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "invoke_specialist_hq_ops", "arguments": {"request_id": "req-e2e-bad-tel", "job_id": "trial", "owner": "worker", "heartbeat_age_s": -5, "progress_age_s": 10}}})
                     self.assertEqual(st_bad_tel, 200)
                     tel_res = json.loads(b_bad_tel["result"]["content"][0]["text"])
-                    self.assertEqual((tel_res["state_classification"], tel_res["next_owner"], tel_res["model_prose_agreed"], len(broker_calls)), ("unknown", "Neon", False, 3))
-                    st_bad_stall, b_bad_stall = _post_mcp(p2, "tok_hq", {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "invoke_specialist_hq_ops", "arguments": {"request_id": "req-e2e-bad-stall", "job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": 720, "stall_after_s": 0}}})
-                    self.assertEqual((st_bad_stall, b_bad_stall["result"]["isError"], len(broker_calls)), (200, True, 3))
+                    self.assertEqual((tel_res["ok"], tel_res["state_classification"], tel_res["next_owner"], tel_res["explanation_status"], len(broker_calls)), (True, "unknown", "Neon", "skipped", 2))
+                    for rid, bad_s in (("req-e2e-bad-stall-0", 0), ("req-e2e-bad-stall-null", None)):
+                        st_bs, b_bs = _post_mcp(p2, "tok_hq", {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "invoke_specialist_hq_ops", "arguments": {"request_id": rid, "job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": 720, "stall_after_s": bad_s}}})
+                        self.assertEqual((st_bs, b_bs["result"]["isError"], len(broker_calls)), (200, True, 2))
+                    st_fail, b_fail = _post_mcp(p2, "tok_hq", {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "invoke_specialist_hq_ops", "arguments": {"request_id": "req-e2e-broker-fail", "job_id": "fail-broker", "owner": "worker", "heartbeat_age_s": 15, "progress_age_s": 420, "include_explanation": True}}})
+                    self.assertEqual(st_fail, 200)
+                    fail_res = json.loads(b_fail["result"]["content"][0]["text"])
+                    self.assertEqual((fail_res["ok"], fail_res["state"], fail_res["explanation_ok"], fail_res["explanation_error"], fail_res["verdict_ok"], fail_res["state_classification"], fail_res["next_owner"], len(broker_calls)), (False, "failed", False, "unavailable", True, "stalled", "Neon", 3))
                 finally:
                     srv2.terminate()
                     srv2.communicate(timeout=10)
