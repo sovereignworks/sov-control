@@ -255,8 +255,13 @@ HQ_AULE_TOOL_CATALOG: list[dict[str, Any]] = [
     SPECIALIST_TOOL_CATALOG[1],
 ]
 SPECIALIST_TOOLS = frozenset(t["name"] for t in SPECIALIST_TOOL_CATALOG)
-HQ_OPS_TOOLS = frozenset({"invoke_specialist_hq_ops", "invoke_specialist_hq_aule", "get_specialist_result"})
-HQ_AULE_TOOLS = HQ_OPS_TOOLS
+HQ_OPS_TOOLS = frozenset(t["name"] for t in HQ_OPS_TOOL_CATALOG)
+HQ_AULE_TOOLS = frozenset(t["name"] for t in HQ_AULE_TOOL_CATALOG)
+_SCOPE_TOOL_SETS: dict[str, frozenset[str]] = {
+    SPECIALIST_SCOPE: SPECIALIST_TOOLS,
+    HQ_OPS_SCOPE: HQ_OPS_TOOLS,
+    HQ_AULE_SCOPE: HQ_AULE_TOOLS,
+}
 _INVOKE_KEYS = frozenset({"request_id", "task", "evidence_refs", "alias", "continue_workflow_id"})
 _HQ_AULE_INVOKE_KEYS = frozenset({"request_id", "job_id", "owner", "heartbeat_age_s", "progress_age_s", "stall_after_s", "wait", "include_explanation"})
 
@@ -274,7 +279,7 @@ def specialist_catalog_for(scope: str, default_catalog: list[dict[str, Any]]) ->
 def dispatch_specialist_scope(
     bridge: SpecialistControlBridge | None, *, scope: str, principal: str, name: str, args: dict[str, Any],
 ) -> dict[str, Any]:
-    allowed = SPECIALIST_TOOLS if scope == SPECIALIST_SCOPE else (HQ_OPS_TOOLS if scope in _HQ_OPS_SCOPES else frozenset())
+    allowed = _SCOPE_TOOL_SETS.get(scope, frozenset())
     if bridge is None or name not in allowed:
         raise AuthError(f"tool_forbidden_for_scope:{name}:{scope}")
     if scope == SPECIALIST_SCOPE and not bridge.has_code_auditor:

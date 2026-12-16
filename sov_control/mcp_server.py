@@ -18,6 +18,7 @@ from .clients import (
     HQ_AULE_SCOPE,
     HQ_AULE_TOOLS,
     HQ_OPS_SCOPE,
+    HQ_OPS_TOOLS,
     SPECIALIST_SCOPE,
     SPECIALIST_TOOLS,
     BundleGallery,
@@ -92,7 +93,9 @@ def _allowed_tools_for(
         return AGENT_TOOLS
     if scope == SPECIALIST_SCOPE and specialist_bridge is not None and specialist_bridge.has_code_auditor:
         return SPECIALIST_TOOLS
-    if scope in (HQ_OPS_SCOPE, HQ_AULE_SCOPE) and specialist_bridge is not None and specialist_bridge.has_hq_aule:
+    if scope == HQ_OPS_SCOPE and specialist_bridge is not None and specialist_bridge.has_hq_aule:
+        return HQ_OPS_TOOLS
+    if scope == HQ_AULE_SCOPE and specialist_bridge is not None and specialist_bridge.has_hq_aule:
         return HQ_AULE_TOOLS
     return frozenset()
 

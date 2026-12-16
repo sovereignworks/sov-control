@@ -145,9 +145,14 @@ class TestHQAuleControlIntegration(unittest.TestCase):
                 port = srv.server_address[1]
                 st_tools, tools_b = _post_mcp(port, "tok_hq", {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
                 self.assertEqual((st_tools, {t["name"] for t in tools_b["result"]["tools"]}), (200, {"invoke_specialist_hq_ops", "get_specialist_result"}))
-                for tok, tool in (("tok_cockpit", "invoke_specialist_hq_ops"), ("tok_code", "invoke_specialist_hq_ops"), ("tok_hq", "invoke_specialist_code_auditor"), ("tok_hq", "list_programs")):
+                st_ltools, ltools_b = _post_mcp(port, "tok_legacy", {"jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {}})
+                self.assertEqual((st_ltools, {t["name"] for t in ltools_b["result"]["tools"]}), (200, {"invoke_specialist_hq_aule", "get_specialist_result"}))
+                for tok, tool in (("tok_cockpit", "invoke_specialist_hq_ops"), ("tok_code", "invoke_specialist_hq_ops"), ("tok_hq", "invoke_specialist_hq_aule"), ("tok_legacy", "invoke_specialist_hq_ops"), ("tok_hq", "invoke_specialist_code_auditor"), ("tok_hq", "list_programs")):
                     st_f, _ = _post_mcp(port, tok, {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": {}}})
                     self.assertEqual(st_f, 403)
+                # Legacy specialist_hq_aule token succeeds on its own listed invocation tool.
+                st_leg, body_leg = _post_mcp(port, "tok_legacy", {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "invoke_specialist_hq_aule", "arguments": {"request_id": "r-leg", "job_id": "j1", "owner": "worker-1", "heartbeat_age_s": 10, "progress_age_s": 400}}})
+                self.assertEqual((st_leg, body_leg["result"].get("isError", False)), (200, False))
                 # Caller override attempt rejected fail-closed.
                 st_ov, body_ov = _post_mcp(port, "tok_hq", {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "invoke_specialist_hq_ops", "arguments": {"request_id": "r-ov", "job_id": "j1", "owner": "scheduler", "memory_revision": "m99", "scheduler_owner": "attacker"}}})
                 self.assertEqual((st_ov, body_ov["result"]["isError"]), (200, True))
