@@ -281,6 +281,13 @@ class TestHQAuleControlIntegration(unittest.TestCase):
                     self.assertEqual(r2.returncode, 0, r2.stderr)
                     r2_json = json.loads(r2.stdout)
                     self.assertEqual((r2_json["memory_id"], r2_json["state_classification"], r2_json["next_owner"], r2_json["pack_sha256"], r2_json["model_prose_agreed"], len(broker_calls)), ("m2", "stalled", "Neon", _M2_SHA, True, 2))
+                    # 5. Invalid telemetry over no-TTY HTTP/MCP -> authoritative unknown + Neon; invalid stall_after_s refused with 0 extra broker calls.
+                    st_bad_tel, b_bad_tel = _post_mcp(p2, "tok_hq", {"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "invoke_specialist_hq_ops", "arguments": {"request_id": "req-e2e-bad-tel", "job_id": "trial", "owner": "worker", "heartbeat_age_s": -5, "progress_age_s": 10, "stall_after_s": 300}}})
+                    self.assertEqual(st_bad_tel, 200)
+                    tel_res = json.loads(b_bad_tel["result"]["content"][0]["text"])
+                    self.assertEqual((tel_res["state_classification"], tel_res["next_owner"], tel_res["model_prose_agreed"], len(broker_calls)), ("unknown", "Neon", False, 3))
+                    st_bad_stall, b_bad_stall = _post_mcp(p2, "tok_hq", {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "invoke_specialist_hq_ops", "arguments": {"request_id": "req-e2e-bad-stall", "job_id": "trial", "owner": "worker", "heartbeat_age_s": 0, "progress_age_s": 720, "stall_after_s": 0}}})
+                    self.assertEqual((st_bad_stall, b_bad_stall["result"]["isError"], len(broker_calls)), (200, True, 3))
                 finally:
                     srv2.terminate()
                     srv2.communicate(timeout=10)
