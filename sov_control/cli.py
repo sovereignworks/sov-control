@@ -90,7 +90,8 @@ _SERVE_STR_ARGS = (
     ("--wf-reader-dsn-file", "", "Optional read-only PostgreSQL DSN file enabling Gallery /workflows inspector."),
     ("--wf-schemas", "wf_control,wf_qa,wf_council", "Comma-separated DBOS schemas exposed in Gallery /workflows."),
     ("--specialist-evidence-catalog", "", "Opt-in JSON file mapping evidence_ref IDs; enables specialist_code_auditor bridge (disabled by default)."),
-    ("--specialist-agent-token-file", "", "Dedicated least-privilege sov-agent bearer token file required with --specialist-evidence-catalog."),
+    ("--hq-aule-pack-file", "", "Opt-in approved versioned JSON pack+memory file; enables specialist_hq_aule bridge (disabled by default)."),
+    ("--specialist-agent-token-file", "", "Dedicated least-privilege sov-agent bearer token file required with specialist bridge flags."),
 )
 
 
@@ -116,6 +117,22 @@ _CLIENT_SUBCOMMANDS: tuple[tuple[str, str, tuple[tuple[str, dict[str, object]], 
         ("--continue-workflow-id", {"default": None}),
     )),
     ("specialist-result", "Fetch persisted specialist result by durable workflow_id over /mcp", (
+        ("--url", {"default": "http://127.0.0.1:18785"}),
+        ("--token-file", {"required": True}),
+        ("--workflow-id", {"required": True}),
+    )),
+    ("hq-aule-invoke", "Invoke opt-in host-pinned hq_aule/ops_triage.v1 over sov-control /mcp", (
+        ("--url", {"default": "http://127.0.0.1:18785"}),
+        ("--token-file", {"required": True}),
+        ("--request-id", {"required": True}),
+        ("--job-id", {"required": True}),
+        ("--owner", {"required": True}),
+        ("--heartbeat-age-s", {"type": float, "default": None}),
+        ("--progress-age-s", {"type": float, "default": None}),
+        ("--stall-after-s", {"type": float, "default": 300.0}),
+        ("--no-wait", {"action": "store_true"}),
+    )),
+    ("hq-aule-result", "Fetch persisted/in-flight hq_aule result by durable workflow_id over /mcp", (
         ("--url", {"default": "http://127.0.0.1:18785"}),
         ("--token-file", {"required": True}),
         ("--workflow-id", {"required": True}),
@@ -148,8 +165,15 @@ def _dispatch_client_cmd(args: argparse.Namespace) -> int | None:
             ) if v is not None
         }
         return _post_mcp_tool(args.url, load_secret_file(Path(args.token_file)), "invoke_specialist_code_auditor", tool_args)
-    if args.cmd == "specialist-result":
+    if args.cmd in ("specialist-result", "hq-aule-result"):
         return _post_mcp_tool(args.url, load_secret_file(Path(args.token_file)), "get_specialist_result", {"workflow_id": args.workflow_id})
+    if args.cmd == "hq-aule-invoke":
+        t_args: dict[str, object] = {
+            "request_id": args.request_id, "job_id": args.job_id, "owner": args.owner,
+            "heartbeat_age_s": args.heartbeat_age_s, "progress_age_s": args.progress_age_s,
+            "stall_after_s": args.stall_after_s, "wait": not bool(args.no_wait),
+        }
+        return _post_mcp_tool(args.url, load_secret_file(Path(args.token_file)), "invoke_specialist_hq_aule", t_args)
     return None
 
 
@@ -164,13 +188,15 @@ def _register_serve_subcommand(sub: argparse._SubParsersAction) -> None:
 
 def _resolve_serve_specialist_bridge(args: argparse.Namespace) -> SpecialistControlBridge | None:
     catalog_raw = str(getattr(args, "specialist_evidence_catalog", "") or "").strip()
-    if not catalog_raw:
+    hq_pack_raw = str(getattr(args, "hq_aule_pack_file", "") or "").strip()
+    if not catalog_raw and not hq_pack_raw:
         return None
     tok_raw = str(getattr(args, "specialist_agent_token_file", "") or "").strip()
     if not tok_raw:
-        raise RailViolation("missing_specialist_agent_token", "--specialist-agent-token-file is required when --specialist-evidence-catalog is set")
+        raise RailViolation("missing_specialist_agent_token", "--specialist-agent-token-file is required when a specialist bridge flag is set")
     return build_specialist_bridge(
-        catalog_path=Path(catalog_raw),
+        catalog_path=Path(catalog_raw) if catalog_raw else None,
+        hq_aule_pack_path=Path(hq_pack_raw) if hq_pack_raw else None,
         agent_url=str(getattr(args, "agent_url", "http://127.0.0.1:18790")),
         agent_token=load_secret_file(Path(tok_raw)),
     )
@@ -198,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         sprint_start_hook=lambda inst, sid, cpath: trigger_systemd_loop(inst, sid, cpath, bindings_dir=state_dir / "bindings"),
         allow_cockpit_confirm=bool(args.allow_cockpit_confirm),
     )
+    specialist_bridge = _resolve_serve_specialist_bridge(args)
     wf_backend = (
         DBOSControlBackend(
             dsn_file=Path(args.dbos_dsn_file),
@@ -221,7 +248,6 @@ def main(argv: list[str] | None = None) -> int:
         agent_token_file=args.agent_token_file, agile_token_file=args.agile_token_file,
         workflow_backend=wf_backend,
     )
-    specialist_bridge = _resolve_serve_specialist_bridge(args)
     ctrl_srv = make_control_server(
         args.host, args.port, control=control, jobs=jobs, tokens=tokens, specialist_bridge=specialist_bridge,
     )
