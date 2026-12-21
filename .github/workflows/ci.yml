@@ -6,7 +6,7 @@ on:
 
 jobs:
   test:
-    runs-on: ${{ vars.SOV_RUNNER_LABEL || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Setup Python venv and dev tools
