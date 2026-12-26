@@ -230,11 +230,17 @@ class JobManager:
         finally:
             self._release_slot(program, job_id)
 
+    def _abort_launch(self, program: str, job_id: str, error: str) -> None:
+        try:
+            self._finish_job(program, job_id, status="failed", results=[], error=error)
+        except Exception:  # noqa: BLE001 - preserve the original launch failure while freeing the slot
+            self._release_slot(program, job_id)
+
     def _launch(self, program: str, job_id: str, fn: Callable[[], None]) -> None:
         try:
             threading.Thread(target=fn, daemon=True).start()
-        except BaseException:
-            self._release_slot(program, job_id)
+        except BaseException as exc:
+            self._abort_launch(program, job_id, f"launch_failed:{type(exc).__name__}")
             raise
 
     def start_chungus(self, *, program: str, stages: list[str] | None = None) -> dict[str, Any]:
@@ -301,8 +307,8 @@ class JobManager:
 
         try:
             append_audit_jsonl(self.control.audit_path, {"event": "start_chungus", "program": code, "job_id": job_id, "stages": list(seq)})
-        except BaseException:
-            self._release_slot(code, job_id)
+        except BaseException as exc:
+            self._abort_launch(code, job_id, f"audit_failed:{type(exc).__name__}")
             raise
         self._launch(code, job_id, _worker)
         return {"ok": True, "job_id": job_id, "program": code, "kind": "chungus", "status": "running", "stages": list(seq)}
@@ -354,8 +360,8 @@ class JobManager:
 
         try:
             append_audit_jsonl(self.control.audit_path, {"event": "start_sprint_review", "program": code, "job_id": job_id, "sprint_id": sid})
-        except BaseException:
-            self._release_slot(code, job_id)
+        except BaseException as exc:
+            self._abort_launch(code, job_id, f"audit_failed:{type(exc).__name__}")
             raise
         self._launch(code, job_id, _worker)
         return {"ok": True, "job_id": job_id, "program": code, "kind": "sprint_review", "status": "running", "sprint_id": sid}
@@ -432,8 +438,8 @@ class JobManager:
                     "human_feedback_sha256": fb_sha,
                 },
             )
-        except BaseException:
-            self._release_slot(code, job_id)
+        except BaseException as exc:
+            self._abort_launch(code, job_id, f"audit_failed:{type(exc).__name__}")
             raise
         self._launch(code, job_id, _worker)
         return {"ok": True, "job_id": job_id, "program": code, "kind": "blueprint", "status": "running", "select_family": family, "select_model": model}
