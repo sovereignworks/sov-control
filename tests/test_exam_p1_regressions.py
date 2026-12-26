@@ -238,6 +238,45 @@ class TestExamP1Regressions(unittest.TestCase):
             self.assertEqual(state_after["loop_launch_status"], "launched")
             self.assertEqual(state_after["last_loop_trigger_warning"], "")
 
+    def test_failed_launch_and_audit_release_disk_reservation(self) -> None:
+        from unittest.mock import patch
+
+        from sov_control.models import PHASE_CHUNGUS
+
+        with tempfile.TemporaryDirectory() as td:
+            agile, control, jobs, _started, _cu, _gu, _odir, _bdir, *_ = build_test_env(self, td)
+            agile.visions.append({"id": "v1"})
+            agile.mvps.append({"id": "m1"})
+            agile.sprints.append({"id": "sp-launch", "program_code": "LNCH", "status": "planned"})
+            control.register_program(program="LNCH", repo_slug="demo", uat_url="http://127.0.0.1:9")
+            control.lock_vision(program="LNCH", note="locked")
+            self.assertEqual(control.get_program_state("LNCH")["phase"], PHASE_CHUNGUS)
+
+            # 1. Audit append failure must mark the on-disk job failed and allow immediate retry.
+            with patch("sov_control.jobs.append_audit_jsonl", side_effect=OSError("disk full")), self.assertRaises(OSError):
+                jobs.start_chungus(program="LNCH", stages=["backlog", "breakdown", "audit"])
+            recs = [jobs.get_job(p.stem) for p in jobs.jobs_dir.glob("job_*.json")]
+            self.assertEqual(len(recs), 1)
+            self.assertEqual(recs[0]["status"], "failed")
+            self.assertIn("audit_failed:OSError", recs[0]["error"])
+
+            # 2. Thread.start failure must also mark the on-disk job failed and allow immediate retry.
+            with patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")), self.assertRaises(RuntimeError):
+                jobs.start_chungus(program="LNCH", stages=["backlog", "breakdown", "audit"])
+            recs2 = [jobs.get_job(p.stem) for p in jobs.jobs_dir.glob("job_*.json")]
+            self.assertEqual(len(recs2), 2)
+            self.assertTrue(all(r["status"] == "failed" for r in recs2))
+            self.assertTrue(any("launch_failed:RuntimeError" in r["error"] for r in recs2))
+
+            # 3. Retry succeeds cleanly without restarting the control process.
+            agile.stories["sp-launch"] = [{"id": "s1", "title": "Story 1", "body": "AC", "status": "backlog"}]
+            ok = jobs.start_chungus(program="LNCH", stages=["backlog", "breakdown", "audit"])
+            self.assertTrue(ok["ok"])
+            for _ in range(50):
+                if jobs.get_job(ok["job_id"])["status"] != "running":
+                    break
+                threading.Event().wait(0.05)
+
 
 if __name__ == "__main__":
     unittest.main()
